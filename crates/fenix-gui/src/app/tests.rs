@@ -8839,6 +8839,7 @@ fn debug_test_session(app: &mut App) {
         client_closed: false,
         exception_filters: Vec::new(),
         pin_values: HashMap::new(),
+        resumed_by_us: None,
         running_on: generation,
     });
 }
@@ -9411,6 +9412,52 @@ fn a_continued_event_clears_the_stopped_state_and_refreshes_panes() {
     assert!(session.call_stack.is_empty());
     let dock: String = app.debug_dock_spans(120).into_iter().map(|(text, _, _)| text).collect();
     assert!(dock.contains("running") && !dock.contains("main.py:3"), "{dock}");
+}
+
+/// Stopped on `main.py:3` in a test session: (app, the file).
+fn stopped_on_line_three(name: &str) -> (TempDir, App, PathBuf) {
+    let dir = TempDir::new(name);
+    let file = dir.write("main.py", "a = 1\nb = 2\nc = 3\nd = 4\n");
+    let mut app = App::with_file(Some(file.to_string_lossy().into_owned()));
+    debug_test_session(&mut app);
+    let session = app.debug_session.as_mut().unwrap();
+    session.stopped_thread = Some(1);
+    session.call_stack = vec![("main".to_string(), file.clone(), 3)];
+    assert_eq!(app.debug_stop_location(), Some((file.clone(), 3)));
+    (dir, app, file)
+}
+
+#[test]
+fn continuing_lets_go_of_the_stop_s_line_at_once_without_waiting_for_the_adapter() {
+    // Most adapters send no `continued` for a continue the client asked
+    // for: the line stayed lit as if still stopped there.
+    let (_dir, mut app, _file) = stopped_on_line_three("debug_continue_clears");
+    app.debug_start_or_continue();
+    let session = app.debug_session.as_ref().unwrap();
+    assert_eq!(session.stopped_thread, None, "running");
+    assert!(session.call_stack.is_empty());
+    assert_eq!(app.debug_stop_location(), None, "no line lit while it runs");
+    let dock: String = app.debug_dock_spans(120).into_iter().map(|(text, _, _)| text).collect();
+    assert!(dock.contains("running"), "{dock}");
+    // An adapter that does send `continued` after: no harm, told once.
+    assert_eq!(app.debug_session.as_ref().unwrap().resumed_by_us, Some(app.debug_session.as_ref().unwrap().generation));
+    let body = fenix_dap::events::ContinuedEventBody::builder().thread_id(1).build();
+    app.apply_dap_event(fenix_dap::DapEvent::Event(fenix_dap::events::Event::Continued(body)));
+    assert_eq!(app.debug_session.as_ref().unwrap().resumed_by_us, None);
+    assert_eq!(app.debug_stop_location(), None);
+}
+
+#[test]
+fn a_step_lets_go_of_the_line_until_the_next_stop_lights_its_own() {
+    let (_dir, mut app, file) = stopped_on_line_three("debug_step_clears");
+    app.debug_step_over();
+    assert_eq!(app.debug_stop_location(), None);
+    // The next stop: its line, once the stack comes.
+    let body = fenix_dap::events::StoppedEventBody::builder().reason(fenix_dap::events::StoppedEventReason::Step).thread_id(Some(1)).build();
+    app.apply_dap_event(fenix_dap::DapEvent::Event(fenix_dap::events::Event::Stopped(body)));
+    app.debug_session.as_mut().unwrap().call_stack = vec![("main".to_string(), file.clone(), 4)];
+    assert_eq!(app.debug_stop_location(), Some((file, 4)));
+    assert_eq!(app.debug_session.as_ref().unwrap().resumed_by_us, None);
 }
 
 #[test]
