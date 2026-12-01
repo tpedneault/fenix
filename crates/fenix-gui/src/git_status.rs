@@ -455,6 +455,12 @@ pub struct GitStatus {
     /// `Some(None)` when there's none; `None` with no forge to ask.
     pub request: Option<Option<RequestLine>>,
     pending_g: bool,
+    /// The newest read of the repository asked for, and the newest one
+    /// shown: reads overlap when operations come quickly one after
+    /// another, and each newer than what's shown is shown as it lands
+    /// (not only the last), but never one older.
+    reads_asked: u64,
+    read_shown: u64,
 }
 
 impl GitStatus {
@@ -481,6 +487,8 @@ impl GitStatus {
             open_after: None,
             request: None,
             pending_g: false,
+            reads_asked: 0,
+            read_shown: 0,
         }
     }
 
@@ -498,13 +506,52 @@ impl GitStatus {
     /// it still exists, and dropping diffs of files that went away.
     pub fn set_snapshot(&mut self, snap: Snapshot) {
         self.loading = false;
+        let reveal = std::mem::take(&mut self.reveal_operations);
+        self.replace_snapshot(snap);
+        if reveal {
+            self.show_operations();
+        }
+    }
+
+    /// A read of the repository starting: its number, for what it sends
+    /// back.
+    pub fn begin_read(&mut self) -> u64 {
+        self.loading = true;
+        self.reads_asked += 1;
+        self.reads_asked
+    }
+
+    /// Whether what read `read` sent is newer than what's shown -- and
+    /// so is shown, from now on, instead.
+    pub fn take_read(&mut self, read: u64) -> bool {
+        if read < self.read_shown {
+            return false;
+        }
+        self.read_shown = read;
+        true
+    }
+
+    /// The working tree's state, ahead of the rest of a snapshot: the
+    /// files move between sections at once; their line counts and
+    /// everything else follow with the snapshot.
+    pub fn set_files(&mut self, status: Option<RepoStatus>, files: Vec<FileEntry>) {
+        let Some(mut snap) = self.snap.clone() else { return };
+        let present: HashSet<(bool, &str)> = files
+            .iter()
+            .flat_map(|f| [(true, f.path.as_str(), f.index_status), (false, f.path.as_str(), f.worktree_status)])
+            .filter(|(_, _, c)| *c != '.' && *c != ' ')
+            .map(|(staged, path, _)| (staged, path))
+            .collect();
+        snap.stats.retain(|(staged, path), _| present.contains(&(*staged, path.as_str())));
+        snap.status = status;
+        snap.files = files;
+        self.replace_snapshot(snap);
+    }
+
+    fn replace_snapshot(&mut self, snap: Snapshot) {
         let old_rows = self.rows();
         let before = old_rows.get(self.cursor).cloned();
         self.snap = Some(snap);
-        if std::mem::take(&mut self.reveal_operations) {
-            self.show_operations();
-            return;
-        }
         let rows = self.rows();
         if rows == old_rows {
             // The timed refresh, with nothing changed: leave the cursor
@@ -1982,6 +2029,39 @@ mod tests {
         let new = text.lines().find(|l| l.contains("new.txt")).unwrap();
         assert_eq!(at(line, "notes/"), at(new, "new.txt"), "{line:?}
 {new:?}");
+    }
+
+    /// The working tree's state, ahead of the rest of a read: a file
+    /// staged moves to Staged at once, its unstaged line counts go with
+    /// it, and the rest of what's shown waits for the snapshot.
+    #[test]
+    fn the_files_move_before_the_rest_of_a_read_lands() {
+        let mut p = page();
+        let read = p.begin_read();
+        assert!(p.loading);
+        let mut files = p.snap.as_ref().unwrap().files.clone();
+        files.iter_mut().filter(|f| f.path == "src/a.rs").for_each(|f| (f.index_status, f.worktree_status) = ('M', '.'));
+        assert!(p.take_read(read));
+        p.set_files(None, files);
+        let text = layout(&p, 120).text;
+        let staged = text.lines().position(|l| l.contains("STAGED") && !l.contains("UNSTAGED")).expect("Staged");
+        let a = text.lines().position(|l| l.contains(" a.rs src")).expect("a.rs");
+        assert!(a > staged, "a.rs is staged now:\n{text}");
+        assert!(!text.lines().nth(a).unwrap().contains("+3"), "its unstaged counts went with it");
+        assert!(p.loading, "the rest of the read is still to come");
+        assert_eq!(p.snap.as_ref().unwrap().recent.len(), 3, "everything else stays until then");
+    }
+
+    /// Reads overlap when operations come quickly: each newer than
+    /// what's shown is shown, one older never is.
+    #[test]
+    fn a_read_older_than_what_s_shown_is_dropped() {
+        let mut p = page();
+        let (first, second) = (p.begin_read(), p.begin_read());
+        assert!(p.take_read(first), "newer than what's shown, though not the newest asked");
+        assert!(p.take_read(second));
+        assert!(p.take_read(second), "a read's snapshot after its files");
+        assert!(!p.take_read(first), "the first read, landing late");
     }
 
     fn file(path: &str, index: char, worktree: char) -> FileEntry {

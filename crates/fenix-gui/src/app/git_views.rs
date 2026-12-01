@@ -151,6 +151,7 @@ impl App {
             last_main_fetch: MainFetch::Skip,
             main_request_id: 0,
             refresh_request_id: 0,
+            refresh_shown_id: 0,
         });
 
         self.refresh_project_root();
