@@ -31,6 +31,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Debugger: continuing or stepping lets go of the line it was stopped on
+  at once -- its highlight, the stack, the values written inline -- until
+  the next stop lights its own. Most debug adapters don't say they've
+  resumed when Fenix asked them to, so the old line stayed lit as if it
+  were still stopped there.
 - A commit message, or a request's description, written by the agent is
   written in a thread of its own -- never the one you're talking in --
   deleted once it's written.

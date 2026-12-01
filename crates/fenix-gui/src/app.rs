@@ -886,6 +886,10 @@ struct DebugSession {
     /// The pins' values, and whether each is this stop's (fresh) or one
     /// before's.
     pin_values: HashMap<debug_breakpoints::Pin, (String, bool)>,
+    /// Fenix itself let connection `on` run (a continue or a step) and
+    /// told the extensions: a `continued` event the adapter may send
+    /// after isn't told again.
+    resumed_by_us: Option<u64>,
     /// The connection that last told of a thread running: what F6 pauses,
     /// a child's when js-debug runs the program in one.
     running_on: u64,
@@ -9165,6 +9169,7 @@ impl App {
             client_closed: false,
             exception_filters: Vec::new(),
             pin_values: HashMap::new(),
+            resumed_by_us: None,
             running_on: generation,
         };
         if let Ok(seq) = session.client.request_json("initialize", debug_initialize_arguments()) {
@@ -9214,9 +9219,21 @@ impl App {
     fn send_debug_step(&mut self, req: fenix_dap::requests::Request) {
         if !self.debug_scope_matches() { return; }
         let Some(session) = self.debug_session.as_ref() else { return };
-        if let Some(client) = session.client_of(session.stopped_on) {
-            let _ = client.request(req);
+        let on = session.stopped_on;
+        let Some(client) = session.client_of(on) else { return };
+        if client.request(req).is_err() {
+            return;
         }
+        // Running from now: the stop's line, its stack and values go at
+        // once -- most adapters send no `continued` for a continue or a
+        // step the client asked for (the DAP says they needn't), so
+        // waiting on one left the old line lit as if still stopped
+        // there. The next stop lights the new one.
+        self.debug_resumed(on);
+        if let Some(session) = self.debug_session.as_mut() {
+            session.resumed_by_us = Some(on);
+        }
+        self.tell_debug(fenix_wasm::host::DebugState::Resumed(on));
     }
 
     /// Sends `setBreakpoints` for `path` from `self.breakpoints`' current

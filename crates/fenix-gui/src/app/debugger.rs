@@ -224,6 +224,26 @@ impl App {
         }
     }
 
+    /// Connection `on` is running again: if it was the one stopped, what
+    /// the stop showed -- its line lit in the code, the stack, the
+    /// variables, the values written inline -- goes, and the pins' values
+    /// are the last stop's.
+    pub(super) fn debug_resumed(&mut self, on: u64) {
+        let Some(session) = self.debug_session.as_mut() else { return };
+        for value in session.pin_values.values_mut() {
+            value.1 = false;
+        }
+        if session.stopped_on == on {
+            session.stopped_thread = None;
+            session.current_frame_id = None;
+            session.call_stack.clear();
+            session.frame_ids.clear();
+            session.selected_frame = 0;
+            session.variables.clear();
+        }
+        self.refresh_debug_panes();
+    }
+
     /// `SPC u n`/`SPC u i`/`SPC u o`/`SPC u p` -- step over/into/out, or
     /// pause. A no-op (with a message) unless actually stopped (step)
     /// or running (pause would be redundant while already stopped).
@@ -628,6 +648,7 @@ impl App {
                 let thread_id = body.thread_id.unwrap_or(0);
                 session.stopped_thread = Some(thread_id);
                 session.last_thread = Some(thread_id);
+                session.resumed_by_us = None;
                 session.stopped_on = on;
                 session.running_on = on;
                 // Stopped on an exception: what it was, to the console.
@@ -651,21 +672,12 @@ impl App {
                 }
             }
             Event::Continued(_) => {
-                let Some(session) = self.debug_session.as_mut() else { return };
-                // The pins' values are the last stop's now.
-                for value in session.pin_values.values_mut() {
-                    value.1 = false;
+                self.debug_resumed(on);
+                // Already told, when Fenix let it run itself.
+                let told = self.debug_session.as_mut().is_some_and(|s| s.resumed_by_us.take() == Some(on));
+                if !told {
+                    self.tell_debug(fenix_wasm::host::DebugState::Resumed(on));
                 }
-                if session.stopped_on == on {
-                    session.stopped_thread = None;
-                    session.current_frame_id = None;
-                    session.call_stack.clear();
-                    session.frame_ids.clear();
-                    session.selected_frame = 0;
-                    session.variables.clear();
-                }
-                self.refresh_debug_panes();
-                self.tell_debug(fenix_wasm::host::DebugState::Resumed(on));
             }
             Event::Terminated(_) | Event::Exited(_) => {
                 // A child's exit code, to the console before it goes.
