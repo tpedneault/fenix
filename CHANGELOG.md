@@ -28,6 +28,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   buffer you were in -- that stays in the workspace you left.
 - `SPC e G` opens the Git page of the repository the folder is in,
   without making it the project.
+- The Git page catches up with an operation sooner: the files move
+  between Unstaged and Staged as soon as `git status` has answered, and
+  the rest of the page reads the repository with its `git` commands side
+  by side instead of one after another (a refresh ran 16 in a row --
+  well over a second on Windows). Operations in quick succession show
+  each result as it lands, not only the last. The seven-pane panel
+  (`[git] layout = panes`) reads its panes side by side too.
 
 ### Fixed
 

@@ -246,7 +246,10 @@ pub enum PageEvent {
     /// The hub's projects' kinds, looked for again off the UI thread once
     /// the extensions' kinds changed.
     HubKinds { buffer: BufferId, generation: u64, kinds: Vec<(PathBuf, fenix_project::ProjectKind)> },
-    GitSnapshot { buffer: BufferId, snapshot: Box<git_status::Snapshot> },
+    /// `read`: the page's read it answers (`GitStatus::begin_read`).
+    GitSnapshot { buffer: BufferId, read: u64, snapshot: Box<git_status::Snapshot> },
+    /// The working tree's state, read first of a snapshot's parts.
+    GitFiles { buffer: BufferId, read: u64, status: Option<fenix_git::RepoStatus>, files: Vec<fenix_git::FileEntry> },
     GitDiff { buffer: BufferId, section: git_status::Section, path: String, diff: git_status::DiffState },
     GitDone { buffer: BufferId, label: String, result: Result<String, String> },
     /// A question for the page to ask -- an undo's preview.
@@ -996,7 +999,7 @@ impl App {
             PageEvent::GitDone { buffer, label, result } if matches!(self.pages.get(&buffer).map(|s| &s.model), Some(PageModel::Rebase(_))) => {
                 self.apply_git_rebase_done(buffer, label, result)
             }
-            event @ (PageEvent::GitSnapshot { .. } | PageEvent::GitDiff { .. } | PageEvent::GitDone { .. } | PageEvent::GitConfirm { .. }) => {
+            event @ (PageEvent::GitSnapshot { .. } | PageEvent::GitFiles { .. } | PageEvent::GitDiff { .. } | PageEvent::GitDone { .. } | PageEvent::GitConfirm { .. }) => {
                 self.apply_git_page_event(event)
             }
             event @ (PageEvent::GitLogData { .. } | PageEvent::GitLogFiles { .. } | PageEvent::GitLogDiff { .. }) => self.apply_git_log_event(event),

@@ -9878,19 +9878,25 @@ fn apply_git_refresh_discards_a_result_from_a_superseded_request() {
     let sentinel = vec![fenix_git::FileEntry { path: "sentinel.txt".to_string(), index_status: 'A', worktree_status: '.' }];
     let session = app.git_session.as_mut().unwrap();
     session.refresh_request_id = 5;
+    session.refresh_shown_id = 3;
     session.files = sentinel.clone();
+    let files = |path: &str| vec![fenix_git::FileEntry { path: path.to_string(), index_status: 'A', worktree_status: '.' }];
+    let data = |files: Vec<fenix_git::FileEntry>| GitRefreshData { status: None, files, branches: Vec::new(), commits: Vec::new(), stashes: Vec::new(), in_progress: None, sides: None };
 
-    // request_id 3 is stale -- must not overwrite the session's
-    // cached file list at all.
-    let stale = GitRefreshData { status: None, files: Vec::new(), branches: Vec::new(), commits: Vec::new(), stashes: Vec::new(), in_progress: None, sides: None };
-    app.apply_git_refresh(3, stale);
+    // request_id 2 is older than what's shown -- must not overwrite the
+    // session's cached file list at all.
+    app.apply_git_refresh(2, data(Vec::new()));
     assert_eq!(app.git_session.as_ref().unwrap().files, sentinel);
 
-    // request_id 5 (current) applies normally.
-    let fresh = vec![fenix_git::FileEntry { path: "fresh.txt".to_string(), index_status: 'A', worktree_status: '.' }];
-    let current = GitRefreshData { status: None, files: fresh.clone(), branches: Vec::new(), commits: Vec::new(), stashes: Vec::new(), in_progress: None, sides: None };
-    app.apply_git_refresh(5, current);
-    assert_eq!(app.git_session.as_ref().unwrap().files, fresh);
+    // request_id 4 isn't the newest asked for, but it's newer than
+    // what's shown: shown now, not when 5 lands.
+    app.apply_git_refresh(4, data(files("four.txt")));
+    assert_eq!(app.git_session.as_ref().unwrap().files, files("four.txt"));
+
+    // request_id 5 (current) applies normally; 4 again, late, doesn't.
+    app.apply_git_refresh(5, data(files("fresh.txt")));
+    app.apply_git_refresh(4, data(files("four.txt")));
+    assert_eq!(app.git_session.as_ref().unwrap().files, files("fresh.txt"));
 }
 
 #[test]

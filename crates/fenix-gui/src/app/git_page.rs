@@ -16,58 +16,87 @@ const COMMIT_LIMIT: usize = 50;
 /// Commits in Recent.
 const RECENT: usize = 10;
 
-/// Everything the page shows, read in one pass.
-fn read_snapshot(root: &Path, base: Option<&str>) -> Snapshot {
-    let (status, files) = fenix_git::status_and_files(root);
-    let upstream = status.as_ref().and_then(|s| s.upstream.clone());
-    let branch = status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
-    let base = fenix_git::resolve_base(root, base).and_then(|b| fenix_git::ahead_behind(root, &b, "HEAD").map(|(ahead, behind)| (b, ahead, behind)));
-    let (unpulled, unpushed) = match &upstream {
-        Some(upstream) => (fenix_git::commits_between(root, "HEAD", upstream, COMMIT_LIMIT), fenix_git::commits_between(root, upstream, "HEAD", COMMIT_LIMIT)),
-        // With nothing pushed yet, what this branch has that its base
-        // doesn't is what a first push would send.
-        None => match &base {
-            Some((b, ..)) if *b != branch && !b.ends_with(&format!("/{branch}")) => (Vec::new(), fenix_git::commits_between(root, b, "HEAD", COMMIT_LIMIT)),
-            _ => (Vec::new(), Vec::new()),
-        },
-    };
-    let recent = fenix_git::list_commits(root, RECENT);
-    let log = oplog::entries(root, 30);
-    let now = now_millis();
-    let undone = undone_times(&oplog::entries(root, 200));
-    let ops = log
-        .into_iter()
-        .map(|e| Op { age: now.saturating_sub(e.time) / 1000, undoable: e.undo.possible(), undone: undone.contains(&e.time), ok: e.ok, time: e.time, label: e.label })
-        .collect();
-    let mut stats = std::collections::HashMap::new();
-    for staged in [false, true] {
-        for (path, added, removed) in fenix_git::working_numstat(root, staged) {
-            stats.insert((staged, path), (added, removed));
-        }
-    }
-    Snapshot {
-        stats,
-        ops,
-        head_subject: recent.first().map(|c| c.message.clone()),
-        push_remote: fenix_git::default_remote(root),
-        base,
-        fetched_secs_ago: fenix_git::seconds_since_fetch(root),
-        files,
-        stashes: fenix_git::list_stashes(root),
-        unpulled,
-        unpushed,
-        recent,
-        in_progress: fenix_git::in_progress(root).map(|op| op.label()),
-        gone: fenix_git::list_branches(root).into_iter().filter(|b| b.upstream_gone && !b.current).map(|b| b.name).collect(),
-        worktrees: fenix_git::list_worktrees(root)
+/// A scoped thread's result, or nothing if it panicked.
+fn joined<T: Default>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle.join().unwrap_or_default()
+}
+
+/// Everything the page shows. The reads are separate `git` runs, which
+/// cost a process start each -- tens of milliseconds, more on Windows --
+/// so they run side by side rather than one after another; and the
+/// working tree's state, what an operation most often changed, goes to
+/// `first` as soon as it's read, ahead of the rest.
+fn read_snapshot(root: &Path, base: Option<&str>, first: impl FnOnce(&Option<fenix_git::RepoStatus>, &[fenix_git::FileEntry])) -> Snapshot {
+    std::thread::scope(|s| {
+        let based = s.spawn(|| fenix_git::resolve_base(root, base).and_then(|b| fenix_git::ahead_behind(root, &b, "HEAD").map(|(ahead, behind)| (b, ahead, behind))));
+        let recent = s.spawn(|| fenix_git::list_commits(root, RECENT));
+        let log = s.spawn(|| oplog::entries(root, 200));
+        let numstat = |staged: bool| s.spawn(move || fenix_git::working_numstat(root, staged));
+        let (unstaged_stats, staged_stats) = (numstat(false), numstat(true));
+        let push_remote = s.spawn(|| fenix_git::default_remote(root));
+        let stashes = s.spawn(|| fenix_git::list_stashes(root));
+        let gone = s.spawn(|| fenix_git::list_branches(root).into_iter().filter(|b| b.upstream_gone && !b.current).map(|b| b.name).collect::<Vec<_>>());
+        let worktrees = s.spawn(|| {
+            fenix_git::list_worktrees(root)
+                .into_iter()
+                .map(|mut w| {
+                    w.path = std::fs::canonicalize(&w.path).map(fenix_lsp::normalize).unwrap_or(w.path);
+                    w
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let (status, files) = fenix_git::status_and_files(root);
+        first(&status, &files);
+        let upstream = status.as_ref().and_then(|s| s.upstream.clone());
+        let branch = status.as_ref().map(|s| s.branch.clone()).unwrap_or_default();
+        let between = |from: String, to: String| s.spawn(move || fenix_git::commits_between(root, &from, &to, COMMIT_LIMIT));
+        let base = joined(based);
+        let (unpulled, unpushed) = match &upstream {
+            Some(upstream) => {
+                let (pulled, pushed) = (between("HEAD".into(), upstream.clone()), between(upstream.clone(), "HEAD".into()));
+                (joined(pulled), joined(pushed))
+            }
+            // With nothing pushed yet, what this branch has that its base
+            // doesn't is what a first push would send.
+            None => match &base {
+                Some((b, ..)) if *b != branch && !b.ends_with(&format!("/{branch}")) => (Vec::new(), joined(between(b.clone(), "HEAD".into()))),
+                _ => (Vec::new(), Vec::new()),
+            },
+        };
+        let recent = joined(recent);
+        let log = joined(log);
+        let now = now_millis();
+        let undone = undone_times(&log);
+        let ops = log
             .into_iter()
-            .map(|mut w| {
-                w.path = std::fs::canonicalize(&w.path).map(fenix_lsp::normalize).unwrap_or(w.path);
-                w
-            })
-            .collect(),
-        status,
-    }
+            .take(30)
+            .map(|e| Op { age: now.saturating_sub(e.time) / 1000, undoable: e.undo.possible(), undone: undone.contains(&e.time), ok: e.ok, time: e.time, label: e.label })
+            .collect();
+        let mut stats = std::collections::HashMap::new();
+        for (staged, handle) in [(false, unstaged_stats), (true, staged_stats)] {
+            for (path, added, removed) in joined(handle) {
+                stats.insert((staged, path), (added, removed));
+            }
+        }
+        Snapshot {
+            stats,
+            ops,
+            head_subject: recent.first().map(|c| c.message.clone()),
+            push_remote: joined(push_remote),
+            base,
+            fetched_secs_ago: fenix_git::seconds_since_fetch(root),
+            files,
+            stashes: joined(stashes),
+            unpulled,
+            unpushed,
+            recent,
+            in_progress: fenix_git::in_progress(root).map(|op| op.label()),
+            gone: joined(gone),
+            worktrees: joined(worktrees),
+            status,
+        }
+    })
 }
 
 fn read_diff(root: &Path, section: Section, path: &str) -> DiffState {
@@ -159,8 +188,12 @@ pub(super) fn run_logged(root: &Path, job: &Job) -> Result<String, String> {
     if let Job::Undo { time, .. } = job {
         return run_undo(root, *time);
     }
-    let head = oplog::rev(root, "HEAD");
-    let branch = oplog::current_branch(root);
+    // Where things stood, for the undo: side by side, as they're two
+    // `git` runs the job itself waits for.
+    let (head, branch) = std::thread::scope(|s| {
+        let branch = s.spawn(|| oplog::current_branch(root));
+        (oplog::rev(root, "HEAD"), branch.join().unwrap_or_default())
+    });
     let not = |why: &str| -> UndoFor {
         let why = why.to_string();
         Box::new(move |_| Undo::Not(why))
@@ -389,17 +422,25 @@ impl App {
         let Some(root) = self.git_page(id).map(|g| g.root.clone()) else { return };
         let fallback = self.config.git_base_branch.clone();
         let Some(g) = self.git_page(id) else { return };
-        g.loading = true;
+        let read = g.begin_read();
         let expanded = g.expanded_files();
         self.page_spawn(move |send| {
             // The project's settings are read here, not on the UI thread.
             let base = super::settings_host::base_branch_in(&root, fallback);
-            let snapshot = read_snapshot(&root, base.as_deref());
-            send(PageEvent::GitSnapshot { buffer: id, snapshot: Box::new(snapshot) });
-            for (section, path) in expanded {
-                let diff = read_diff(&root, section, &path);
-                send(PageEvent::GitDiff { buffer: id, section, path, diff });
-            }
+            let snapshot = read_snapshot(&root, base.as_deref(), |status, files| {
+                send(PageEvent::GitFiles { buffer: id, read, status: status.clone(), files: files.to_vec() });
+            });
+            send(PageEvent::GitSnapshot { buffer: id, read, snapshot: Box::new(snapshot) });
+            // The open diffs side by side too.
+            std::thread::scope(|s| {
+                for (section, path) in expanded {
+                    let (root, send) = (&root, &send);
+                    s.spawn(move || {
+                        let diff = read_diff(root, section, &path);
+                        send(PageEvent::GitDiff { buffer: id, section, path, diff });
+                    });
+                }
+            });
         });
     }
 
@@ -580,9 +621,14 @@ impl App {
 
     pub(super) fn apply_git_page_event(&mut self, event: PageEvent) {
         match event {
-            PageEvent::GitSnapshot { buffer, snapshot } => {
-                if let Some(g) = self.git_page(buffer) {
+            PageEvent::GitSnapshot { buffer, read, snapshot } => {
+                if let Some(g) = self.git_page(buffer).and_then(|g| g.take_read(read).then_some(g)) {
                     g.set_snapshot(*snapshot);
+                }
+            }
+            PageEvent::GitFiles { buffer, read, status, files } => {
+                if let Some(g) = self.git_page(buffer).and_then(|g| g.take_read(read).then_some(g)) {
+                    g.set_files(status, files);
                 }
             }
             PageEvent::GitDiff { buffer, section, path, diff } => {

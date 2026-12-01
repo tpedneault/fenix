@@ -1856,6 +1856,9 @@ struct GitSession {
     /// faster later one" guard as `main_request_id`, just for the whole-
     /// session refresh instead of a single diff fetch.
     refresh_request_id: u64,
+    /// The newest of those shown: one older is discarded, one newer is
+    /// shown even when a newer still is on its way.
+    refresh_shown_id: u64,
 }
 
 /// A background `git status --porcelain=v2 --branch` poller for one open
@@ -3987,14 +3990,27 @@ pub(crate) struct GitRefreshData {
 /// The actual four `git` shell-outs `git_refresh_session` needs -- called
 /// either inline (test mode, no `event_proxy`) or from inside its
 /// spawned background thread.
+///
+/// Side by side, not one after another: each is a process start, and
+/// the panel waits for the slowest rather than for all of them added up.
 fn fetch_git_refresh_data(repo_root: &Path) -> GitRefreshData {
-    let (status, files) = fenix_git::status_and_files(repo_root);
-    let branches = fenix_git::list_branches(repo_root);
-    let commits = fenix_git::list_commits(repo_root, 50);
-    let stashes = fenix_git::list_stashes(repo_root);
-    let in_progress = fenix_git::in_progress(repo_root);
-    let sides = fenix_git::conflict_sides(repo_root);
-    GitRefreshData { status, files, branches, commits, stashes, in_progress, sides }
+    std::thread::scope(|s| {
+        let branches = s.spawn(|| fenix_git::list_branches(repo_root));
+        let commits = s.spawn(|| fenix_git::list_commits(repo_root, 50));
+        let stashes = s.spawn(|| fenix_git::list_stashes(repo_root));
+        let sides = s.spawn(|| fenix_git::conflict_sides(repo_root));
+        let (status, files) = fenix_git::status_and_files(repo_root);
+        let in_progress = fenix_git::in_progress(repo_root);
+        GitRefreshData {
+            status,
+            files,
+            branches: branches.join().unwrap_or_default(),
+            commits: commits.join().unwrap_or_default(),
+            stashes: stashes.join().unwrap_or_default(),
+            in_progress,
+            sides: sides.join().unwrap_or_default(),
+        }
+    })
 }
 
 /// The standard xterm 256-color palette -- 0-15 the fixed default
@@ -9842,10 +9858,14 @@ impl App {
     /// superseded it (`request_id` mismatch) or the session's since
     /// closed.
     fn apply_git_refresh(&mut self, request_id: u64, data: GitRefreshData) {
-        let Some(session) = self.git_session.as_ref() else { return };
-        if session.refresh_request_id != request_id {
+        // Any read newer than the one shown is shown as it lands -- not
+        // only the newest asked for, which, with actions coming quickly,
+        // kept the panes as they were until the last read was in.
+        let Some(session) = self.git_session.as_mut() else { return };
+        if request_id < session.refresh_shown_id {
             return;
         }
+        session.refresh_shown_id = request_id;
         let (status_buffer, staged_buffer, unstaged_buffer, branches_buffer, commits_buffer, stash_buffer) = (
             session.status_buffer,
             session.staged_buffer,
