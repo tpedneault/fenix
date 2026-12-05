@@ -288,6 +288,121 @@ pub fn tag(repo: &Path, name: &str, at: &str) -> Result<String, String> {
     run_action(repo, &strings(&["tag", name, at]))
 }
 
+/// The commit tag `name` points at, for bringing it back.
+pub fn tag_target(repo: &Path, name: &str) -> Option<String> {
+    run_lines(repo, &["rev-parse", "--verify", "--quiet", &format!("refs/tags/{name}^{{commit}}")]).into_iter().next()
+}
+
+pub fn delete_tag(repo: &Path, name: &str) -> Result<String, String> {
+    run_action(repo, &strings(&["tag", "-d", name]))
+}
+
+/// Pushes the one tag `name` to `remote`.
+pub fn push_tag(repo: &Path, remote: &str, name: &str) -> Result<String, String> {
+    run_action(repo, &strings(&["push", remote, &format!("refs/tags/{name}")]))
+}
+
+/// Deletes the tag `name` on `remote`.
+pub fn delete_remote_tag(repo: &Path, remote: &str, name: &str) -> Result<String, String> {
+    run_action(repo, &strings(&["push", remote, "--delete", &format!("refs/tags/{name}")]))
+}
+
+/// Where an ignore pattern goes: the repository's `.gitignore` (shared,
+/// committed), or -- `local` -- its `info/exclude` (this clone only).
+pub fn ignore_file(repo: &Path, local: bool) -> Option<std::path::PathBuf> {
+    if !local {
+        return Some(crate::disk::under(repo, ".gitignore"));
+    }
+    let printed = run_lines(repo, &["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]).into_iter().next()?;
+    Some(crate::disk::from_git(repo, &printed))
+}
+
+/// Adds `pattern` to the ignore file (`ignore_file`), on a line of its
+/// own.
+pub fn ignore(repo: &Path, pattern: &str, local: bool) -> Result<String, String> {
+    let path = ignore_file(repo, local).ok_or("not a git repository")?;
+    let text = crate::disk::read_to_string(&path).unwrap_or_default();
+    if text.lines().any(|l| l.trim() == pattern) {
+        return Ok(format!("{pattern} was already in {}", path.display()));
+    }
+    if let Some(dir) = path.parent() {
+        crate::disk::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut text = text;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(pattern);
+    text.push('\n');
+    crate::disk::write(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(format!("{pattern} added to {}", path.display()))
+}
+
+/// Takes `pattern` back out of the ignore file -- its last line saying
+/// exactly that.
+pub fn unignore(repo: &Path, pattern: &str, local: bool) -> Result<String, String> {
+    let path = ignore_file(repo, local).ok_or("not a git repository")?;
+    let text = crate::disk::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| l.trim() == pattern) else {
+        return Err(format!("{pattern} isn't in {} any more", path.display()));
+    };
+    lines.remove(at);
+    let mut out = lines.join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    crate::disk::write(&path, out.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(format!("{pattern} taken out of {}", path.display()))
+}
+
+/// Moves the commits on `from` that `upstream` doesn't have onto a new
+/// branch `name`, and puts `from` back where `upstream` is: "I committed
+/// on main by mistake". You end up on `name`, uncommitted changes and
+/// all; `from`'s files aren't touched, since it isn't checked out when
+/// it moves.
+pub fn spin_off(repo: &Path, name: &str, from: &str, upstream: &str) -> Result<String, String> {
+    let mut out = run_action(repo, &strings(&["switch", "-c", name]))?;
+    out.push_str(&run_action(repo, &strings(&["branch", "-f", from, upstream]))?);
+    Ok(out)
+}
+
+/// The three steps of a bisect: started between a known-bad and a
+/// known-good commit, a verdict on each commit it checks out, ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BisectMark {
+    Good,
+    Bad,
+    Skip,
+}
+
+impl BisectMark {
+    pub fn word(self) -> &'static str {
+        match self {
+            BisectMark::Good => "good",
+            BisectMark::Bad => "bad",
+            BisectMark::Skip => "skip",
+        }
+    }
+}
+
+/// Starts a bisect: `bad` has the problem, `good` doesn't. Git checks
+/// out the commit halfway between.
+pub fn bisect_start(repo: &Path, bad: &str, good: &str) -> Result<String, String> {
+    run_action(repo, &strings(&["bisect", "start", bad, good]))
+}
+
+/// The verdict on the commit checked out: git checks out the next, or
+/// names the first bad commit.
+pub fn bisect_mark(repo: &Path, mark: BisectMark) -> Result<String, String> {
+    run_action(repo, &strings(&["bisect", mark.word()]))
+}
+
+/// Ends the bisect, back on the branch it started from.
+pub fn bisect_reset(repo: &Path) -> Result<String, String> {
+    run_action(repo, &strings(&["bisect", "reset"]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -300,6 +415,90 @@ mod tests {
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-q", "-m", "first"]);
         dir
+    }
+
+    use crate::oplog::{apply, Undo};
+
+    /// What `git args` prints, trimmed.
+    fn out(dir: &Path, args: &[&str]) -> String {
+        crate::run_args(dir, args).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn a_pattern_is_ignored_shared_or_just_here_and_taken_back() {
+        let dir = repo("verbs_ignore");
+        dir.write("build.log", "x\n");
+        dir.write(".gitignore", "target"); // no final newline
+        ignore(dir.path(), "/build.log", false).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(), "target\n/build.log\n");
+        assert!(ignore(dir.path(), "/build.log", false).unwrap().contains("already"), "not twice");
+        assert!(!out(dir.path(), &["status", "--porcelain"]).contains("build.log"));
+        apply(dir.path(), &Undo::Unignore { pattern: "/build.log".into(), local: false }).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(), "target\n");
+
+        ignore(dir.path(), "*.log", true).unwrap();
+        assert!(std::fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap().ends_with("*.log\n"));
+        assert!(!out(dir.path(), &["status", "--porcelain"]).contains("build.log"), "ignored, just here");
+    }
+
+    #[test]
+    fn commits_made_on_the_wrong_branch_spin_off_onto_a_new_one_and_back() {
+        let dir = repo("verbs_spin_off");
+        let upstream = out(dir.path(), &["rev-parse", "HEAD"]);
+        git(dir.path(), &["update-ref", "refs/remotes/origin/main", &upstream]);
+        dir.write("a.txt", "two\n");
+        git(dir.path(), &["commit", "-q", "-am", "oops, on main"]);
+        let was = out(dir.path(), &["rev-parse", "HEAD"]);
+        dir.write("wip.txt", "uncommitted\n");
+
+        spin_off(dir.path(), "feature", "main", "origin/main").unwrap();
+        assert_eq!(out(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+        assert_eq!(out(dir.path(), &["rev-parse", "feature"]), was, "the commit went with it");
+        assert_eq!(out(dir.path(), &["rev-parse", "main"]), upstream, "main is back where origin has it");
+        assert!(dir.path().join("wip.txt").exists(), "uncommitted work came along");
+
+        apply(dir.path(), &Undo::SpinOff { name: "feature".into(), from: "main".into(), was: was.clone() }).unwrap();
+        assert_eq!(out(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(out(dir.path(), &["rev-parse", "main"]), was);
+        assert!(out(dir.path(), &["branch", "--list", "feature"]).is_empty());
+    }
+
+    #[test]
+    fn a_bisect_finds_the_first_bad_commit() {
+        let dir = repo("verbs_bisect");
+        let good = out(dir.path(), &["rev-parse", "HEAD"]);
+        for (i, text) in ["two", "three", "BROKEN", "five", "six"].iter().enumerate() {
+            dir.write("a.txt", &format!("{text}\n"));
+            git(dir.path(), &["commit", "-q", "-am", &format!("step {i}")]);
+        }
+        let started = bisect_start(dir.path(), "HEAD", &good).unwrap();
+        assert!(started.contains("Bisecting"), "{started}");
+        assert_eq!(crate::in_progress(dir.path()), Some(crate::InProgress::Bisect));
+        let mut last = String::new();
+        for _ in 0..5 {
+            let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
+            let broken = ["BROKEN", "five", "six"].iter().any(|t| text.contains(t));
+            last = bisect_mark(dir.path(), if broken { BisectMark::Bad } else { BisectMark::Good }).unwrap();
+            if last.contains("is the first bad commit") {
+                break;
+            }
+        }
+        assert!(last.contains("is the first bad commit") && last.contains("step 2"), "{last}");
+        bisect_reset(dir.path()).unwrap();
+        assert_eq!(crate::in_progress(dir.path()), None);
+        assert_eq!(out(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    }
+
+    #[test]
+    fn a_deleted_tag_comes_back_where_it_was() {
+        let dir = repo("verbs_tags");
+        let at = out(dir.path(), &["rev-parse", "HEAD"]);
+        tag(dir.path(), "v1", "HEAD").unwrap();
+        assert_eq!(tag_target(dir.path(), "v1"), Some(at.clone()));
+        delete_tag(dir.path(), "v1").unwrap();
+        assert!(crate::list_tags(dir.path()).is_empty());
+        apply(dir.path(), &Undo::CreateTag { name: "v1".into(), at: at.clone() }).unwrap();
+        assert_eq!(crate::list_tags(dir.path()), ["v1"]);
     }
 
     fn log(dir: &Path) -> Vec<String> {

@@ -708,6 +708,9 @@ struct ComposeSession {
     /// `seed` is only a starting point, a template: `A` writes over it
     /// until it's been touched. Never what you wrote and didn't send.
     agent_over_seed: bool,
+    /// A commit of what's written is running (hooks, signing): `Enter`
+    /// again doesn't commit it twice.
+    committing: bool,
 }
 
 /// The Merge view (`SPC g x`): the conflicted files on the left, the
@@ -9951,9 +9954,15 @@ impl App {
     /// while one that doesn't is a real error.
     fn run_git_operation(&mut self, what: &str, result: Result<String, String>) {
         let repo_root = self.git_action_repo_root();
+        self.run_git_operation_in(&repo_root, what, result);
+    }
+
+    /// `run_git_operation` for the repository at `repo_root` -- one that
+    /// ran in the background, while what's focused may have moved on.
+    fn run_git_operation_in(&mut self, repo_root: &Path, what: &str, result: Result<String, String>) {
         match result {
             Ok(_) => self.set_message(format!("{what} finished")),
-            Err(err) => match fenix_git::in_progress(&repo_root) {
+            Err(err) => match fenix_git::in_progress(repo_root) {
                 Some(op) => self.set_error(format!("{} -- resolve the conflicts, then SPC g x c to continue", op.label())),
                 None => self.set_error(format!("{what} failed: {}", err.trim().lines().next().unwrap_or("").trim())),
             },
@@ -10426,7 +10435,7 @@ impl App {
         let title = self.keys_text(&purpose.title());
         self.pane_titles.insert(pane, title);
         self.windows_mut().focus(pane);
-        self.compose = Some(ComposeSession { pane, buffer, purpose, returning_to, seed: seed.to_string(), agent_over_seed: false });
+        self.compose = Some(ComposeSession { pane, buffer, purpose, returning_to, seed: seed.to_string(), agent_over_seed: false, committing: false });
         // A blank one is there to be typed into: it opens in Insert, so
         // the first word written isn't run as commands (`P` pasting).
         // One with text to edit (an amend, a description) opens in Normal.
@@ -10609,18 +10618,7 @@ impl App {
             return;
         }
         if let ComposePurpose::CommitMessage { repo_root } = &purpose {
-            match fenix_git::commit(repo_root, &body) {
-                Ok(_) => {
-                    self.close_compose();
-                    let summary = body.lines().next().unwrap_or_default().to_string();
-                    self.set_message(format!("committed: {summary}"));
-                    self.git_refresh_all_views();
-                }
-                // The draft stays put, same as a failed post: a hook
-                // that rejected the message is something you fix in the
-                // message.
-                Err(err) => self.set_error(format!("commit failed: {err} -- the message is still here")),
-            }
+            self.git_commit_in_background(repo_root.clone(), "committed", body, fenix_git::commit);
             self.wake_caret();
         }
     }

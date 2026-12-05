@@ -365,6 +365,11 @@ keys'; the palette has the commands).
 | `SPC g x c` / `SPC g x a` | Continue / abort the suspended rebase, merge, cherry-pick or revert |
 | `SPC g q` | Close the Git view in front -- the panel, graph or conflicts view, or a Git page |
 | `o` / `M` (Git page) | This branch's pull request -- review it, or open one / the reviews (the Review extension) |
+| `Tab` (Git page, a new file or a stash) | Show what's in it: a new file's contents, a new folder's files, a stash's files and then a file's diff |
+| `i` (Git page, a new file) | Ignore it: in `.gitignore`, every file of its kind, or just in this clone (`info/exclude`) |
+| `b s` (Git page) | Spin off: the commits not pushed yet onto a new branch, this one back to its upstream |
+| `B` (a commit's menu, Git or Log page) / `r g` `r b` `r s` `r a` (Git page) | Bisect, good there and bad at HEAD / this commit is good, bad, skip it, end the bisect |
+| `.` / `d` (Git page, a tag) | Its menu: push it, delete it here or everywhere / delete it here |
 | `Enter` / `q` (Compose) | Send what's written / discard it (also used for commit messages) |
 | `A` (a commit message, a pull request's description or a review's summary, Normal mode) | The agent writes it, into the box, while the box is empty or still its untouched template. With your text in the box `A` is Vim's, append at the line's end: clear it to ask again |
 | `1` / `2` (Merge) | Jump to the Conflicts / Merge pane |

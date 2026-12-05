@@ -92,6 +92,34 @@ pub(crate) fn run_action(repo: &Path, args: &[String]) -> Result<String, String>
 /// `run_action` with some environment variables set over the defaults --
 /// an interactive rebase's own `GIT_SEQUENCE_EDITOR`, say.
 pub(crate) fn run_action_env(repo: &Path, args: &[String], env: &[(&str, &str)]) -> Result<String, String> {
+    while_index_locked(|| run_action_env_once(repo, args, env))
+}
+
+/// Whether git refused because another `git` held the index's lock --
+/// which it checks before changing anything.
+fn index_locked(err: &str) -> bool {
+    err.contains("index.lock") && err.contains("File exists")
+}
+
+/// Runs `action`, again a few times while the index is locked: a read of
+/// the repository (a `git status` refreshing the index) can hold the lock
+/// for a moment just as an operation starts -- staging files in quick
+/// succession, with the page reading between them.
+fn while_index_locked(mut action: impl FnMut() -> Result<String, String>) -> Result<String, String> {
+    let mut result = action();
+    for _ in 0..5 {
+        match &result {
+            Err(err) if index_locked(err) => {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                result = action();
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+fn run_action_env_once(repo: &Path, args: &[String], env: &[(&str, &str)]) -> Result<String, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let ran = match run_there(repo, &args, env, None) {
         Some(ran) => ran,
@@ -133,6 +161,10 @@ pub(crate) fn run_status(repo: &Path, args: &[&str]) -> bool {
 /// non-zero exit is, since from the caller's point of view both mean
 /// "the patch didn't apply."
 pub(crate) fn run_action_stdin(repo: &Path, args: &[String], stdin: &str) -> Result<String, String> {
+    while_index_locked(|| run_action_stdin_once(repo, args, stdin))
+}
+
+fn run_action_stdin_once(repo: &Path, args: &[String], stdin: &str) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -172,6 +204,27 @@ mod tests {
     fn run_action_stdin_reports_an_error_for_an_unrecognized_subcommand() {
         let result = run_action_stdin(&std::env::temp_dir(), &["not-a-real-subcommand".to_string()], "payload\n");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn an_action_refused_for_a_held_index_lock_runs_again() {
+        let mut tries = 0;
+        let result = while_index_locked(|| {
+            tries += 1;
+            if tries < 3 {
+                Err("fatal: Unable to create '/r/.git/index.lock': File exists.".to_string())
+            } else {
+                Ok("done".to_string())
+            }
+        });
+        assert_eq!((result, tries), (Ok("done".to_string()), 3));
+        // Any other failure is final at once.
+        let mut tries = 0;
+        let _ = while_index_locked(|| {
+            tries += 1;
+            Err("fatal: pathspec 'x' did not match any files".to_string())
+        });
+        assert_eq!(tries, 1);
     }
 
     #[test]

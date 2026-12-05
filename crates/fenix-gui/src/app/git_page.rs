@@ -13,6 +13,22 @@ use fenix_git::{ApplyTarget, CommitKind, ResetMode};
 
 /// Commits listed in the Unpushed/Unpulled sections at most.
 const COMMIT_LIMIT: usize = 50;
+/// What stash `index` holds, for the page to show under it.
+fn read_stash(root: &Path, index: usize) -> crate::git_status::StashView {
+    use crate::git_status::StashView;
+    match fenix_git::stash_contents(root, index) {
+        Ok(text) => {
+            let files = fenix_diff::parse(&text);
+            if files.is_empty() {
+                StashView::Empty("nothing in it".to_string())
+            } else {
+                StashView::Loaded(files)
+            }
+        }
+        Err(e) => StashView::Empty(first_line(&e)),
+    }
+}
+
 /// Commits in Recent.
 const RECENT: usize = 10;
 
@@ -35,6 +51,7 @@ fn read_snapshot(root: &Path, base: Option<&str>, first: impl FnOnce(&Option<fen
         let (unstaged_stats, staged_stats) = (numstat(false), numstat(true));
         let push_remote = s.spawn(|| fenix_git::default_remote(root));
         let stashes = s.spawn(|| fenix_git::list_stashes(root));
+        let tags = s.spawn(|| fenix_git::list_tags(root));
         let gone = s.spawn(|| fenix_git::list_branches(root).into_iter().filter(|b| b.upstream_gone && !b.current).map(|b| b.name).collect::<Vec<_>>());
         let worktrees = s.spawn(|| {
             fenix_git::list_worktrees(root)
@@ -80,6 +97,7 @@ fn read_snapshot(root: &Path, base: Option<&str>, first: impl FnOnce(&Option<fen
             }
         }
         Snapshot {
+            tags: joined(tags),
             stats,
             ops,
             head_subject: recent.first().map(|c| c.message.clone()),
@@ -100,7 +118,20 @@ fn read_snapshot(root: &Path, base: Option<&str>, first: impl FnOnce(&Option<fen
 }
 
 fn read_diff(root: &Path, section: Section, path: &str) -> DiffState {
-    match fenix_git::file_diff(root, path, section == Section::Staged) {
+    let text = match section {
+        // A new folder: what's in it.
+        Section::Untracked if path.ends_with('/') => {
+            let files = fenix_git::untracked_in(root, path);
+            let shown: Vec<&str> = files.iter().take(8).map(|f| f.strip_prefix(path).unwrap_or(f)).collect();
+            let more = files.len().saturating_sub(shown.len());
+            let tail = if more > 0 { format!(", and {more} more") } else { String::new() };
+            return DiffState::Empty(format!("{}: {}{tail}", crate::git_status::count(files.len(), "new file"), shown.join(", ")));
+        }
+        // A new file: its contents, as a patch adding them all.
+        Section::Untracked => fenix_git::untracked_diff(root, path),
+        _ => fenix_git::file_diff(root, path, section == Section::Staged),
+    };
+    match text {
         Ok(text) => match fenix_diff::parse(&text).into_iter().next() {
             Some(diff) if diff.is_binary => DiffState::Empty("a binary file -- no text to show".to_string()),
             Some(diff) if !diff.hunks.is_empty() => DiffState::Loaded(Box::new(diff)),
@@ -188,12 +219,10 @@ pub(super) fn run_logged(root: &Path, job: &Job) -> Result<String, String> {
     if let Job::Undo { time, .. } = job {
         return run_undo(root, *time);
     }
-    // Where things stood, for the undo: side by side, as they're two
-    // `git` runs the job itself waits for.
-    let (head, branch) = std::thread::scope(|s| {
-        let branch = s.spawn(|| oplog::current_branch(root));
-        (oplog::rev(root, "HEAD"), branch.join().unwrap_or_default())
-    });
+    // Where things stood, for the undo -- read before the job only when
+    // the job can move HEAD; one that can't has it read while it runs.
+    let start = (!keeps_head(job)).then(|| oplog::Start::read(root));
+    let (head, branch) = start.as_ref().map(|s| (s.head.clone(), s.branch.clone())).unwrap_or_default();
     let not = |why: &str| -> UndoFor {
         let why = why.to_string();
         Box::new(move |_| Undo::Not(why))
@@ -245,9 +274,63 @@ pub(super) fn run_logged(root: &Path, job: &Job) -> Result<String, String> {
         Job::Continue | Job::Abort | Job::Skip => not("a rebase or merge step -- undo the whole rebase or merge instead"),
         Job::WorktreeAdd { .. } => not("remove the worktree with w d"),
         Job::WorktreeRemove(_) | Job::WorktreePrune => not("add it again with w a"),
+        Job::Ignore { pattern, local } => fixed(Undo::Unignore { pattern: pattern.clone(), local: *local }),
+        Job::SpinOff { name, from, .. } => fixed(Undo::SpinOff { name: name.clone(), from: from.clone(), was: head }),
+        Job::BisectStart { .. } | Job::Bisect(_) => not("a bisect is ended with r a -- that puts you back where it started"),
+        Job::BisectReset => not("start it again from the commit menu (B)"),
+        Job::PushTag { .. } => not("a push can't be taken back from here -- . on the tag, D, deletes it there"),
+        Job::DeleteTag { name, remote: None } => match fenix_git::tag_target(root, name) {
+            Some(at) => fixed(Undo::CreateTag { name: name.clone(), at }),
+            None => not("the tag wasn't there to delete"),
+        },
+        Job::DeleteTag { remote: Some(remote), .. } => not(&format!("it's gone from {remote} too -- tag the commit again and push it")),
         Job::Undo { .. } => unreachable!("handled above"),
     };
-    oplog::logged(root, &job.label(), || run_job(root, job), undo)
+    match start {
+        Some(start) => oplog::logged_from(root, &job.label(), start, || run_job(root, job), undo),
+        None => oplog::logged_keeping_head(root, &job.label(), || run_job(root, job), undo),
+    }
+}
+
+/// Whether `job` leaves HEAD where it is -- so its log entry's "before"
+/// can be read while it runs, and its "after" is the same. Its undo
+/// mustn't need HEAD or the branch (`run_logged` has neither for it).
+fn keeps_head(job: &Job) -> bool {
+    matches!(
+        job,
+        Job::Stage(_)
+            | Job::Unstage(_)
+            | Job::Apply { .. }
+            | Job::Discard(_)
+            | Job::Push(_)
+            | Job::PushTags(_)
+            | Job::Fetch
+            | Job::Rename { .. }
+            | Job::DeleteBranches(_)
+            | Job::Tag { .. }
+            | Job::Stash(_)
+            | Job::StashApply(_)
+            | Job::StashPop(_)
+            | Job::StashDrop(_)
+            | Job::WorktreeAdd { .. }
+            | Job::WorktreeRemove(_)
+            | Job::WorktreePrune
+            | Job::Ignore { .. }
+            | Job::PushTag { .. }
+            | Job::DeleteTag { .. }
+    )
+}
+
+/// What a bisect step said, in a line: the first bad commit when it's
+/// found, else how far there is to go.
+fn bisect_news(text: &str) -> String {
+    let found = text.lines().find(|l| l.contains("is the first bad commit")).map(str::trim);
+    let subject = text.lines().skip_while(|l| !l.contains("is the first bad commit")).find(|l| l.starts_with("    ")).map(str::trim);
+    match (found, subject) {
+        (Some(found), Some(subject)) => format!("{found} -- {subject} · r a ends the bisect"),
+        (Some(found), None) => format!("{found} · r a ends the bisect"),
+        _ => format!("{} · r g good, r b bad, r s skip", first_line(text)),
+    }
 }
 
 /// The line of git's output worth showing: the first that isn't a hint.
@@ -309,6 +392,7 @@ fn run_job(root: &Path, job: &Job) -> Result<String, String> {
         Job::Abort => match fenix_git::in_progress(root) {
             Some(fenix_git::InProgress::Rebase { .. }) => fenix_git::rebase_abort(root),
             Some(fenix_git::InProgress::Merge) => fenix_git::merge_abort(root),
+            Some(fenix_git::InProgress::Bisect) => fenix_git::bisect_reset(root),
             Some(op) => Err(format!("{} can't be aborted from here -- finish it with git", op.label())),
             None => Err("nothing in progress to abort".to_string()),
         },
@@ -318,6 +402,19 @@ fn run_job(root: &Path, job: &Job) -> Result<String, String> {
         Job::WorktreeAdd { branch, path } => fenix_git::add_worktree(root, path, branch, None),
         Job::WorktreeRemove(path) => fenix_git::remove_worktree(root, path),
         Job::WorktreePrune => fenix_git::prune_worktrees(root),
+        Job::Ignore { pattern, local } => fenix_git::ignore(root, pattern, *local),
+        Job::SpinOff { name, from, upstream } => fenix_git::spin_off(root, name, from, upstream),
+        Job::BisectStart { good } => fenix_git::bisect_start(root, "HEAD", good),
+        Job::Bisect(mark) => fenix_git::bisect_mark(root, *mark),
+        Job::BisectReset => fenix_git::bisect_reset(root),
+        Job::PushTag { remote, name } => fenix_git::push_tag(root, remote, name),
+        Job::DeleteTag { name, remote } => {
+            let mut out = fenix_git::delete_tag(root, name)?;
+            if let Some(remote) = remote {
+                out.push_str(&fenix_git::delete_remote_tag(root, remote, name)?);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -484,6 +581,12 @@ impl App {
                     send(PageEvent::GitDiff { buffer: id, section, path, diff });
                 });
             }
+            Action::LoadStash(index) => {
+                self.page_spawn(move |send| {
+                    let view = read_stash(&root, index);
+                    send(PageEvent::GitStash { buffer: id, index, view });
+                });
+            }
             Action::Close => self.close_page(id),
             Action::OpenFile { path, line } => {
                 let full = root.join(&path);
@@ -563,16 +666,27 @@ impl App {
         }
     }
 
-    /// Runs `job` for page `id` off the UI thread; one at a time.
+    /// Runs `job` for page `id` off the UI thread, one at a time: asked
+    /// for while another runs, it runs next. A stage or unstage shows on
+    /// the page at once either way.
     fn git_page_run(&mut self, id: BufferId, job: Job) {
         let Some(g) = self.git_page(id) else { return };
-        if let Some(busy) = &g.busy {
-            g.message = Some((format!("still running {busy} -- wait for it to finish"), true));
+        let number = g.next_job(&job);
+        if g.busy.is_some() {
+            g.message = Some((format!("next: {}", job.label()), false));
+            g.queue.push_back((number, job));
             return;
         }
+        g.message = None;
+        self.git_page_start(id, number, job);
+    }
+
+    /// Starts operation `number` for page `id`.
+    fn git_page_start(&mut self, id: BufferId, number: u64, job: Job) {
+        let Some(g) = self.git_page(id) else { return };
         let label = job.label();
         g.busy = Some(label.clone());
-        g.message = None;
+        g.running = Some(number);
         g.open_after = match &job {
             Job::WorktreeAdd { path, .. } => Some(path.clone()),
             _ => None,
@@ -592,24 +706,54 @@ impl App {
             Compose::Amend(flags) => (CommitKind::Amend(body.clone()), flags),
             Compose::Reword(flags) => (CommitKind::Reword(body.clone()), flags),
         };
-        let head = oplog::rev(&root, "HEAD");
-        let label = match &kind {
-            CommitKind::Amend(_) => "amend",
-            CommitKind::Reword(_) => "reword",
-            _ => "commit",
+        let (label, verb) = match &kind {
+            CommitKind::Amend(_) => ("amend", "amended"),
+            CommitKind::Reword(_) => ("reword", "reworded"),
+            _ => ("commit", "committed"),
         };
-        let result = oplog::logged(&root, &format!("{label}: {}", body.lines().next().unwrap_or_default()), || fenix_git::commit_with(&root, &kind, flags), move |_| {
-            Undo::Reset { to: head, soft: true, saved: None }
+        self.git_commit_in_background(root, verb, body, move |root, body| {
+            let start = oplog::Start::read(root);
+            let head = start.head.clone();
+            oplog::logged_from(root, &format!("{label}: {}", body.lines().next().unwrap_or_default()), start, || fenix_git::commit_with(root, &kind, flags), move |_| {
+                Undo::Reset { to: head, soft: true, saved: None }
+            })
         });
+    }
+
+    /// Commits the compose buffer's message with `commit`, off the UI
+    /// thread: a pre-commit hook or signing can take seconds, and the
+    /// editor isn't held up meanwhile. The compose pane stays open until
+    /// it's done -- closed when it worked, kept with the message when it
+    /// didn't.
+    pub(super) fn git_commit_in_background(&mut self, root: PathBuf, verb: &'static str, body: String, commit: impl FnOnce(&Path, &str) -> Result<String, String> + Send + 'static) {
+        let Some(compose) = self.compose.as_mut() else { return };
+        if compose.committing {
+            self.set_message("still committing -- a moment".to_string());
+            return;
+        }
+        compose.committing = true;
+        let buffer = compose.buffer;
+        self.set_message("committing…".to_string());
+        let summary = body.lines().next().unwrap_or_default().to_string();
+        self.page_spawn(move |send| {
+            let result = commit(&root, &body);
+            send(PageEvent::GitCommitted { compose: buffer, verb, summary, result });
+        });
+    }
+
+    /// A commit `git_commit_in_background` ran, finished.
+    pub(super) fn apply_git_committed(&mut self, compose: BufferId, verb: &'static str, summary: String, result: Result<String, String>) {
+        // Still the compose pane it was written in (not closed meanwhile,
+        // or another opened since)?
+        let ours = self.compose.as_ref().is_some_and(|c| c.buffer == compose);
+        if let Some(c) = self.compose.as_mut().filter(|_| ours) {
+            c.committing = false;
+        }
         match result {
             Ok(_) => {
-                self.close_compose();
-                let summary = body.lines().next().unwrap_or_default().to_string();
-                let verb = match kind {
-                    CommitKind::Amend(_) => "amended",
-                    CommitKind::Reword(_) => "reworded",
-                    _ => "committed",
-                };
+                if ours {
+                    self.close_compose();
+                }
                 self.set_message(format!("{verb}: {summary}"));
                 self.git_refresh_all_views();
             }
@@ -617,6 +761,7 @@ impl App {
             // in the message.
             Err(err) => self.set_error(format!("commit failed: {} -- the message is still here", first_line(&err))),
         }
+        self.wake_caret();
     }
 
     pub(super) fn apply_git_page_event(&mut self, event: PageEvent) {
@@ -636,14 +781,24 @@ impl App {
                     g.set_diff(section, path, diff);
                 }
             }
+            PageEvent::GitStash { buffer, index, view } => {
+                if let Some(g) = self.git_page(buffer) {
+                    g.set_stash(index, view);
+                }
+            }
             PageEvent::GitDone { buffer, label, result } => {
                 let Some(g) = self.git_page(buffer) else { return };
                 g.busy = None;
-                let stopped = fenix_git::in_progress(&g.root).map(|op| op.label());
                 let (text, failed) = match &result {
                     Ok(out) => (out.clone(), false),
                     Err(err) => (err.clone(), true),
                 };
+                if let Some(number) = g.running.take() {
+                    g.job_finished(number, !failed);
+                }
+                // Only a failure can have stopped a rebase or merge
+                // halfway: what succeeded needn't ask.
+                let stopped = if failed { fenix_git::in_progress(&g.root).map(|op| op.label()) } else { None };
                 g.output = std::iter::once(format!("$ {label}")).chain(text.lines().map(str::to_string)).collect();
                 // A new worktree opens as its own workspace.
                 let opened = g.open_after.take().filter(|_| !failed);
@@ -651,9 +806,16 @@ impl App {
                     (true, Some(op)) => (format!("{label} stopped: {op} -- resolve the conflicts (r x), then r c"), true),
                     (true, None) => (format!("{label} failed: {}  ($ shows everything)", first_line(&text)), true),
                     (false, _) if label.starts_with("push ") && matches!(g.request, Some(None)) => (format!("{label} ✓ · o opens a pull request"), false),
+                    // What a bisect says is the point: how many steps are
+                    // left, or which commit is the first bad one.
+                    (false, _) if label.starts_with("bisect") && !first_line(&text).is_empty() => (bisect_news(&text), false),
                     (false, _) => (format!("{label} ✓"), false),
                 });
                 let pushed = !failed && label.starts_with("push ");
+                let next = g.queue.pop_front();
+                if let Some((number, job)) = next {
+                    self.git_page_start(buffer, number, job);
+                }
                 self.git_refresh_all_views();
                 if pushed {
                     self.code_forge_branch(buffer);
@@ -856,6 +1018,188 @@ mod tests {
         assert_eq!(repo.git(&["log", "-1", "--format=%B"]), "Add b\n\nBecause.");
         assert!(app.compose.is_none());
         assert!(!text(&mut app).contains("STAGED"), "the page caught up");
+    }
+
+    /// Keys pressed while an operation runs are queued, not refused:
+    /// each file shows as staged at once, and they're all staged in turn.
+    #[test]
+    fn stages_asked_for_while_another_runs_are_shown_at_once_and_run_in_turn() {
+        let repo = Repo::new("queue");
+        repo.write("a.txt", "one\nTWO\nthree\n");
+        repo.write("b.txt", "new\n");
+        let mut app = app_on(&repo, "a.txt");
+        // Something's running (in the app, off the UI thread).
+        page_mut(&mut app).busy = Some("fetch".to_string());
+        goto(&mut app, |r| matches!(r, Row::File { path, .. } if path == "a.txt"));
+        press(&mut app, "s");
+        goto(&mut app, |r| matches!(r, Row::File { path, .. } if path == "b.txt"));
+        press(&mut app, "s");
+        let shown = text(&mut app);
+        assert!(shown.contains("STAGED  2") && !shown.contains("UNSTAGED") && !shown.contains("UNTRACKED"), "both staged on the page at once:\n{shown}");
+        assert!(shown.contains("… fetch  · then 2 more"), "{shown}");
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "", "git hasn't run them yet");
+        assert_eq!(page_mut(&mut app).queue.len(), 2);
+
+        // The running one finishes: the queued ones run, in order.
+        let id = app.focused_buffer_id();
+        app.apply_git_page_event(PageEvent::GitDone { buffer: id, label: "fetch".to_string(), result: Ok(String::new()) });
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "a.txt\nb.txt");
+        let g = page_mut(&mut app);
+        assert!(g.queue.is_empty() && g.busy.is_none());
+        let shown = text(&mut app);
+        assert!(shown.contains("STAGED  2") && shown.contains("stage b.txt ✓"), "{shown}");
+    }
+
+    /// A commit runs off the UI thread; `Enter` again while it does
+    /// doesn't commit twice.
+    #[test]
+    fn a_commit_running_isn_t_sent_again() {
+        let repo = Repo::new("commit_once");
+        repo.write("b.txt", "new\n");
+        repo.git(&["add", "b.txt"]);
+        let mut app = app_on(&repo, "a.txt");
+        press(&mut app, "cc");
+        let compose = app.compose.as_ref().expect("the message editor opened").buffer;
+        if let Some(ob) = app.buffers.get_mut(compose) {
+            let mut c = Cursor::at_start();
+            ob.buffer.replace_range(&mut c, 0, 0, "Add b");
+        }
+        app.compose.as_mut().unwrap().committing = true;
+        app.compose_submit();
+        assert_eq!(repo.git(&["log", "--format=%s"]), "first", "not committed again");
+        assert!(app.compose.is_some());
+        app.compose.as_mut().unwrap().committing = false;
+        app.compose_submit();
+        assert_eq!(repo.git(&["log", "-1", "--format=%s"]), "Add b");
+        assert!(app.compose.is_none());
+        let entry = &fenix_git::oplog::entries(&repo.dir, 1)[0];
+        assert!(entry.label.starts_with("commit: Add b") && entry.before != entry.after && entry.undo.possible(), "{entry:?}");
+    }
+
+    /// `Tab` on a new file shows what's in it; `s` on any of it stages
+    /// the whole file.
+    #[test]
+    fn a_new_file_opens_to_its_contents_and_stages_whole() {
+        let repo = Repo::new("untracked_preview");
+        repo.write("new.txt", "first line\nsecond line\n");
+        std::fs::create_dir_all(repo.dir.join("notes")).unwrap();
+        repo.write("notes/x.md", "x\n");
+        repo.write("notes/y.md", "y\n");
+        let mut app = app_on(&repo, "a.txt");
+        goto(&mut app, |r| matches!(r, Row::File { section: Section::Untracked, path } if path == "new.txt"));
+        press(&mut app, "\t");
+        let shown = text(&mut app);
+        assert!(shown.contains("+first line") && shown.contains("+second line"), "{shown}");
+        goto(&mut app, |r| matches!(r, Row::File { section: Section::Untracked, path } if path == "notes/"));
+        press(&mut app, "\t");
+        assert!(text(&mut app).contains("2 new files: x.md, y.md"), "{}", text(&mut app));
+        goto(&mut app, |r| matches!(r, Row::Line { section: Section::Untracked, path, line: 1, .. } if path == "new.txt"));
+        press(&mut app, "s");
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "new.txt");
+    }
+
+    /// `Tab` on a stash shows its files, and a file its diff -- to look
+    /// at, not to stage from.
+    #[test]
+    fn a_stash_opens_to_its_files_and_their_diffs() {
+        let repo = Repo::new("stash_preview");
+        repo.write("a.txt", "one\nSTASHED\nthree\n");
+        repo.write("new.txt", "untracked too\n");
+        repo.git(&["stash", "push", "-q", "--include-untracked", "-m", "half done"]);
+        let mut app = app_on(&repo, "a.txt");
+        page_mut(&mut app).folded.clear();
+        goto(&mut app, |r| *r == Row::Stash(0));
+        press(&mut app, "\t");
+        let shown = text(&mut app);
+        assert!(shown.contains("a.txt") && shown.contains("new.txt"), "its files, untracked one included:\n{shown}");
+        goto(&mut app, |r| matches!(r, Row::StashFile { path, .. } if path == "a.txt"));
+        press(&mut app, "\t");
+        let shown = text(&mut app);
+        assert!(shown.contains("+STASHED") && shown.contains("-two"), "{shown}");
+        goto(&mut app, |r| matches!(r, Row::Line { section: Section::Stashes, .. }));
+        press(&mut app, "s");
+        assert!(text(&mut app).contains("a stash's contents are only shown here"), "{}", text(&mut app));
+        assert_eq!(repo.git(&["diff", "--cached", "--name-only"]), "", "nothing staged");
+    }
+
+    #[test]
+    fn i_ignores_an_untracked_file_and_u_takes_it_back() {
+        let repo = Repo::new("ignore");
+        repo.write("build.log", "noise\n");
+        let mut app = app_on(&repo, "a.txt");
+        goto(&mut app, |r| matches!(r, Row::File { section: Section::Untracked, path } if path == "build.log"));
+        press(&mut app, "i");
+        assert!(text(&mut app).contains("*.log"), "every one of its kind offered:\n{}", text(&mut app));
+        press(&mut app, "i");
+        assert_eq!(std::fs::read_to_string(repo.dir.join(".gitignore")).unwrap(), "/build.log\n");
+        let shown = text(&mut app);
+        assert!(!shown.contains("build.log") || shown.contains("ignore /build.log ✓"), "{shown}");
+        press(&mut app, "Uy");
+        assert_eq!(std::fs::read_to_string(repo.dir.join(".gitignore")).unwrap(), "");
+    }
+
+    /// Committed on main by mistake: `b s` moves it to a new branch and
+    /// puts main back where origin has it.
+    #[test]
+    fn unpushed_commits_spin_off_onto_a_new_branch() {
+        let repo = Repo::new("spin_off");
+        repo.git(&["push", "-q", "-u", "origin", "main"]);
+        repo.write("a.txt", "one\noops\nthree\n");
+        repo.git(&["commit", "-q", "-am", "meant for a branch"]);
+        let oops = repo.git(&["rev-parse", "HEAD"]);
+        let mut app = app_on(&repo, "a.txt");
+        press(&mut app, "bs");
+        let id = app.focused_buffer_id();
+        if let Some(PageModel::Git(g)) = app.pages.get_mut(&id).map(|s| &mut s.model) {
+            g.type_text("feature");
+        }
+        press(&mut app, "\n");
+        assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "feature");
+        assert_eq!(repo.git(&["rev-parse", "feature"]), oops);
+        assert_eq!(repo.git(&["rev-parse", "main"]), repo.git(&["rev-parse", "origin/main"]));
+        press(&mut app, "Uy");
+        assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+        assert_eq!(repo.git(&["rev-parse", "main"]), oops, "undone");
+    }
+
+    #[test]
+    fn a_bisect_starts_from_a_commit_and_is_driven_from_the_rebase_menu() {
+        let repo = Repo::new("bisect");
+        for step in ["two", "three", "four"] {
+            repo.write("a.txt", &format!("{step}\n"));
+            repo.git(&["commit", "-q", "-am", step]);
+        }
+        let first = repo.git(&["rev-list", "--max-parents=0", "HEAD"]);
+        let mut app = app_on(&repo, "a.txt");
+        page_mut(&mut app).folded.clear();
+        goto(&mut app, |r| matches!(r, Row::Commit { hash, section: Section::Recent } if *hash == first));
+        press(&mut app, "\nB");
+        assert!(repo.dir.join(".git/BISECT_LOG").exists(), "bisecting");
+        let shown = text(&mut app);
+        assert!(shown.contains("BISECTING  r g good · r b bad · r s skip · r a end"), "the banner's keys are the bisect's:\n{shown}");
+        assert!(shown.contains("Bisecting:"), "how far there is to go:\n{shown}");
+        press(&mut app, "r");
+        assert!(text(&mut app).contains("end the bisect"), "{}", text(&mut app));
+        press(&mut app, "a");
+        assert!(!repo.dir.join(".git/BISECT_LOG").exists(), "ended");
+        assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    }
+
+    #[test]
+    fn a_tag_is_listed_pushed_and_deleted_and_comes_back_with_u() {
+        let repo = Repo::new("tags");
+        repo.git(&["tag", "v1"]);
+        let mut app = app_on(&repo, "a.txt");
+        page_mut(&mut app).folded.clear();
+        assert!(text(&mut app).contains("TAGS"), "{}", text(&mut app));
+        goto(&mut app, |r| *r == Row::Tag("v1".into()));
+        press(&mut app, ".p");
+        assert_eq!(repo.git(&["ls-remote", "--tags", "origin"]).lines().count(), 1, "pushed");
+        goto(&mut app, |r| *r == Row::Tag("v1".into()));
+        press(&mut app, "dy");
+        assert_eq!(repo.git(&["tag"]), "");
+        press(&mut app, "Uy");
+        assert_eq!(repo.git(&["tag"]), "v1", "back");
     }
 
     #[test]

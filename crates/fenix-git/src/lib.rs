@@ -37,7 +37,7 @@ pub use branch::{list_branches, list_remote_branches, list_tags, Branch};
 pub use commit::{commit_meta, commits_between, list_commits, Commit, CommitMeta};
 pub use compare::{changed_file_diff, changed_files, fetch_remote, remote_of, show_at, untracked_diff, working_numstat, ChangedFile, Range, Side};
 pub use conflict::{find_conflicts, resolve_conflict, Conflict, Resolution};
-pub use diff::{commit_diff, diff_refs, file_diff, stash_diff};
+pub use diff::{commit_diff, diff_refs, file_diff, stash_contents, stash_diff, untracked_in};
 pub use files::{list_files, FileEntry};
 pub use graph::{assign_lanes, commit_graph, lane_count, GraphCommit, GraphRow};
 pub use practice::practice_repository;
@@ -50,6 +50,7 @@ pub use worktree::{add_worktree, checked_out_elsewhere, default_worktree_path, l
 pub use verbs::{
     ahead_behind, autosquash, autosquash_args, branch_args, commit_args, commit_message, commit_with, contains, create_branch_at,
     default_remote, merge_base, merges_cleanly, pull_merge, push_args, push_tags, push_with, remotes, rename_branch, resolve_base, shortstat, stash_args, stash_with, tag,
+    bisect_mark, bisect_reset, bisect_start, delete_remote_tag, delete_tag, ignore, ignore_file, push_tag, spin_off, tag_target, unignore, BisectMark,
     CommitFlags, CommitKind, PushOptions, StashOptions,
 };
 

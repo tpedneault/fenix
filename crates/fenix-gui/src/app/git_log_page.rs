@@ -230,7 +230,11 @@ impl App {
                 };
                 log.output = std::iter::once(format!("$ {label}")).chain(text.lines().map(str::to_string)).collect();
                 let first = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("hint:")).unwrap_or("").to_string();
-                log.message = Some(if failed { (format!("{label} failed: {first}  ($ shows everything)"), true) } else { (format!("{label} ✓ -- U on the Git page undoes it"), false) });
+                log.message = Some(match (failed, label.starts_with("bisect")) {
+                    (true, _) => (format!("{label} failed: {first}  ($ shows everything)"), true),
+                    (false, true) => (format!("{first} -- on the Git page (SPC g g), r g / r b / r s mark each commit"), false),
+                    (false, false) => (format!("{label} ✓ -- U on the Git page undoes it"), false),
+                });
                 // A commit opened before may not exist any more.
                 log.open.retain(|_, d| *d != Detail::Loading);
                 self.git_refresh_all_views();

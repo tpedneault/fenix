@@ -401,6 +401,9 @@ impl GitLog {
                 items.push(verb("o", "check out", "detached, to look around"));
                 items.push(verb("b", "branch here…", ""));
                 items.push(verb("t", "tag here…", ""));
+                if on_head && !is_head {
+                    items.push(verb("B", "bisect from here", "good here, bad at HEAD"));
+                }
                 if on_head {
                     items.push(verb("i", "rebase from here…", "reorder, reword, squash, drop"));
                     items.push(danger(verb("r", "reset to here…", "soft / mixed / hard")));
@@ -458,6 +461,7 @@ impl GitLog {
             (MenuKind::Commit, 'v') => run(Job::Revert(hash)),
             (MenuKind::Commit, 'c') => run(Job::CherryPick(hash)),
             (MenuKind::Commit, 'o') => run(Job::Checkout(hash)),
+            (MenuKind::Commit, 'B') => run(Job::BisectStart { good: hash }),
             (MenuKind::Commit, 'b') => {
                 self.input = Some(Input { label: format!("New branch at {}", short(&hash)), text: String::new(), purpose: InputPurpose::BranchAt(hash) });
                 none

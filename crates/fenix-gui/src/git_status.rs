@@ -14,11 +14,11 @@
 //! host (`app/git_page.rs`) reads the repository and runs what an
 //! `Action` asks for, off the UI thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 use fenix_diff::{FileDiff, LineKind};
-use fenix_git::{ApplyTarget, Commit, CommitFlags, CommitKind, FileEntry, PushOptions, RepoStatus, ResetMode, Stash, StashOptions};
+use fenix_git::{ApplyTarget, BisectMark, Commit, CommitFlags, CommitKind, FileEntry, PushOptions, RepoStatus, ResetMode, Stash, StashOptions};
 
 use crate::page::{fit, frame, CardLook, Chip, Grid, Key, Page, Popup, Role};
 
@@ -48,6 +48,8 @@ pub struct Snapshot {
     pub ops: Vec<Op>,
     /// The repository's worktrees -- listed when there's more than one.
     pub worktrees: Vec<fenix_git::Worktree>,
+    /// Its tags, newest first.
+    pub tags: Vec<String>,
     /// Lines added and removed per changed file, by (staged, path): read
     /// once with the rest, so a row's counts cost nothing to draw.
     pub stats: std::collections::HashMap<(bool, String), (usize, usize)>,
@@ -93,6 +95,7 @@ pub enum Section {
     Unpulled,
     Unpushed,
     Recent,
+    Tags,
     Worktrees,
     Operations,
 }
@@ -108,6 +111,7 @@ impl Section {
             Section::Unpulled => "Unpulled",
             Section::Unpushed => "Unpushed",
             Section::Recent => "Recent commits",
+            Section::Tags => "Tags",
             Section::Worktrees => "Worktrees",
             Section::Operations => "Operations",
         }
@@ -116,6 +120,12 @@ impl Section {
     /// Sections whose files have a diff to expand.
     pub fn has_diffs(self) -> bool {
         matches!(self, Section::Unstaged | Section::Staged)
+    }
+
+    /// Sections whose files `Tab` opens: the diffs, and a new file's
+    /// contents.
+    fn opens(self) -> bool {
+        self.has_diffs() || self == Section::Untracked
     }
 }
 
@@ -154,9 +164,14 @@ pub enum Row {
     Hunk { section: Section, path: String, hunk: usize },
     Line { section: Section, path: String, hunk: usize, line: usize },
     Stash(usize),
+    /// A file a stash holds, shown once `Tab` opened the stash. Its
+    /// diff's rows are `Hunk`s and `Line`s of `Section::Stashes`, their
+    /// path `stash_key(index, path)`.
+    StashFile { index: usize, path: String },
     Commit { section: Section, hash: String },
     /// An operation-log entry, by its time.
     Op(u64),
+    Tag(String),
     Worktree(PathBuf),
 }
 
@@ -166,15 +181,17 @@ impl Row {
             Row::Section(s) | Row::File { section: s, .. } | Row::Hunk { section: s, .. } | Row::Line { section: s, .. } | Row::Commit { section: s, .. } => {
                 Some(*s)
             }
-            Row::Stash(_) => Some(Section::Stashes),
+            Row::Stash(_) | Row::StashFile { .. } => Some(Section::Stashes),
             Row::Op(_) => Some(Section::Operations),
+            Row::Tag(_) => Some(Section::Tags),
             Row::Worktree(_) => Some(Section::Worktrees),
         }
     }
 
     fn path(&self) -> Option<&str> {
         match self {
-            Row::File { path, .. } | Row::Hunk { path, .. } | Row::Line { path, .. } => Some(path),
+            Row::Hunk { section: Section::Stashes, path, .. } | Row::Line { section: Section::Stashes, path, .. } => split_stash_key(path).map(|(_, p)| p),
+            Row::File { path, .. } | Row::Hunk { path, .. } | Row::Line { path, .. } | Row::StashFile { path, .. } => Some(path),
             _ => None,
         }
     }
@@ -187,6 +204,59 @@ pub enum DiffState {
     Loaded(Box<FileDiff>),
     /// Nothing to show (binary, or the change went away).
     Empty(String),
+}
+
+/// What an opened stash holds: its files' diffs, read once when `Tab`
+/// opens it.
+#[derive(Debug, Clone)]
+pub enum StashView {
+    Loading,
+    Loaded(Vec<FileDiff>),
+    Empty(String),
+}
+
+/// The key a stash's file goes by among the page's opened diffs (and in
+/// its diff rows): the stash's index, then the path.
+fn stash_key(index: usize, path: &str) -> String {
+    format!("{index}:{path}")
+}
+
+fn split_stash_key(key: &str) -> Option<(usize, &str)> {
+    let (index, path) = key.split_once(':')?;
+    Some((index.parse().ok()?, path))
+}
+
+/// Why `row` can't be staged or discarded, when it's part of a stash.
+fn read_only(row: &Row) -> Option<&'static str> {
+    matches!(row, Row::StashFile { .. } | Row::Hunk { section: Section::Stashes, .. } | Row::Line { section: Section::Stashes, .. })
+        .then_some("a stash's contents are only shown here -- . on the stash applies or pops it")
+}
+
+/// The working-tree path a diff row of `section` is about.
+fn real_path(section: Section, path: String) -> String {
+    match section {
+        Section::Stashes => split_stash_key(&path).map(|(_, p)| p.to_string()).unwrap_or(path),
+        _ => path,
+    }
+}
+
+/// The path a stash's file diff is about: its new one, or its old one
+/// when it was deleted.
+fn stash_file_path(diff: &FileDiff) -> &str {
+    if diff.new_path == "/dev/null" {
+        &diff.old_path
+    } else {
+        &diff.new_path
+    }
+}
+
+fn stash_file_letter(diff: &FileDiff) -> char {
+    match diff.status {
+        fenix_diff::FileStatus::Added => 'A',
+        fenix_diff::FileStatus::Deleted => 'D',
+        fenix_diff::FileStatus::Renamed => 'R',
+        fenix_diff::FileStatus::Modified => 'M',
+    }
 }
 
 /// A git operation for the host to run off the UI thread.
@@ -229,6 +299,18 @@ pub enum Job {
     WorktreeAdd { branch: String, path: PathBuf },
     WorktreeRemove(PathBuf),
     WorktreePrune,
+    /// Add `pattern` to `.gitignore`, or (`local`) to `info/exclude`.
+    Ignore { pattern: String, local: bool },
+    /// Move the commits `upstream` doesn't have from `from` onto a new
+    /// branch `name`, and `from` back to `upstream`.
+    SpinOff { name: String, from: String, upstream: String },
+    /// Bisect between HEAD (bad) and `good`.
+    BisectStart { good: String },
+    Bisect(BisectMark),
+    BisectReset,
+    PushTag { remote: String, name: String },
+    /// Delete a tag here -- and on `remote`, when there's one.
+    DeleteTag { name: String, remote: Option<String> },
 }
 
 impl Job {
@@ -269,6 +351,15 @@ impl Job {
             Job::WorktreeAdd { branch, .. } => format!("check {branch} out in a worktree"),
             Job::WorktreeRemove(path) => format!("remove the worktree {}", path.display()),
             Job::WorktreePrune => "prune worktrees".to_string(),
+            Job::Ignore { pattern, local: false } => format!("ignore {pattern}"),
+            Job::Ignore { pattern, local: true } => format!("ignore {pattern}, just here"),
+            Job::SpinOff { name, from, .. } => format!("spin off {from}'s new commits to {name}"),
+            Job::BisectStart { good } => format!("bisect from {}", short(good)),
+            Job::Bisect(mark) => format!("bisect: {}", mark.word()),
+            Job::BisectReset => "bisect: end".to_string(),
+            Job::PushTag { remote, name } => format!("push tag {name} to {remote}"),
+            Job::DeleteTag { name, remote: None } => format!("delete tag {name}"),
+            Job::DeleteTag { name, remote: Some(remote) } => format!("delete tag {name} here and on {remote}"),
         }
     }
 
@@ -309,6 +400,8 @@ pub enum Action {
     None,
     Refresh,
     LoadDiff { section: Section, path: String },
+    /// Read what stash `index` holds (`Tab` on it).
+    LoadStash(usize),
     Close,
     OpenFile { path: String, line: Option<usize> },
     Run(Job),
@@ -346,6 +439,8 @@ pub enum MenuKind {
     Reset,
     StashRow,
     Worktree,
+    Ignore,
+    TagRow,
     Help,
 }
 
@@ -397,6 +492,7 @@ pub enum InputPurpose {
     TagAt(String),
     PushElsewhere,
     NewWorktree,
+    SpinOff { from: String, upstream: String },
 }
 
 /// A one-line field typed into on the page.
@@ -424,6 +520,99 @@ pub struct Flags {
     pub dry_run: bool,
 }
 
+/// The pattern that ignores just `path`: anchored at the repository's
+/// top, so a file of the same name elsewhere isn't caught too.
+fn ignore_pattern(path: &str) -> String {
+    format!("/{path}")
+}
+
+/// `*.log` for `logs/build.log`: every file of its kind.
+fn extension_pattern(path: &str) -> Option<String> {
+    let name = path.trim_end_matches('/').rsplit('/').next()?;
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!path.ends_with('/') && !stem.is_empty() && !ext.is_empty()).then(|| format!("*.{ext}"))
+}
+
+/// Tags listed, newest first.
+const TAGS_SHOWN: usize = 20;
+
+/// A stage or unstage shown on the page before git has done it.
+struct Predicted {
+    /// Its operation's number.
+    job: u64,
+    what: Job,
+    /// The first read that began once it had finished: what that read
+    /// shows is what happened, and the guess goes. `None` while it runs.
+    settled_by: Option<u64>,
+}
+
+/// `snap`'s files as they'll be once `job` -- a stage or an unstage of
+/// whole files -- has run. Only what's certain moves: a conflicted
+/// file, a rename, an untracked folder (which becomes its files) wait
+/// for git. Applying it again changes nothing, so a read that landed
+/// before or after git did the job shows the same.
+fn predict(snap: &mut Snapshot, job: &Job) {
+    let (paths, staging) = match job {
+        Job::Stage(paths) => (paths, true),
+        Job::Unstage(paths) => (paths, false),
+        _ => return,
+    };
+    let simple = |c: char| matches!(c, 'M' | 'A' | 'D' | 'T') || unchanged(c);
+    for path in paths {
+        if path.ends_with('/') {
+            continue;
+        }
+        let Some(i) = snap.files.iter().position(|f| f.path == *path) else { continue };
+        let f = &mut snap.files[i];
+        if conflicted(f) || !(f.index_status == '?' || (simple(f.index_status) && simple(f.worktree_status))) {
+            continue;
+        }
+        let gone = if staging {
+            match (f.index_status, f.worktree_status) {
+                ('?', _) => {
+                    (f.index_status, f.worktree_status) = ('A', '.');
+                    false
+                }
+                (_, w) if unchanged(w) => false,
+                // Added, then deleted: nothing left to stage.
+                ('A', 'D') => true,
+                (i, w) => {
+                    if unchanged(i) {
+                        f.index_status = w;
+                    }
+                    f.worktree_status = '.';
+                    false
+                }
+            }
+        } else {
+            match (f.index_status, f.worktree_status) {
+                (i, _) if unchanged(i) || i == '?' => false,
+                // A new file unstaged is untracked again -- or nothing,
+                // if it's been deleted since.
+                ('A', 'D') => true,
+                ('A', _) => {
+                    (f.index_status, f.worktree_status) = ('?', '?');
+                    false
+                }
+                (i, w) => {
+                    if unchanged(w) {
+                        f.worktree_status = i;
+                    }
+                    f.index_status = '.';
+                    false
+                }
+            }
+        };
+        if gone {
+            snap.files.remove(i);
+        }
+        // The line counts go with the change, when there are none there.
+        if let Some(counts) = snap.stats.remove(&(!staging, path.clone())) {
+            snap.stats.entry((staging, path.clone())).or_insert(counts);
+        }
+    }
+}
+
 pub struct GitStatus {
     pub root: PathBuf,
     pub name: String,
@@ -442,6 +631,18 @@ pub struct GitStatus {
     pub message: Option<(String, bool)>,
     /// What's running now.
     pub busy: Option<String>,
+    /// The number of the operation running (`next_job`).
+    pub running: Option<u64>,
+    /// Operations asked for while another ran, to run in turn: a key
+    /// pressed again before the last one finished (`s` on file after
+    /// file) is done next, not refused.
+    pub queue: VecDeque<(u64, Job)>,
+    /// Operations numbered so far.
+    jobs: u64,
+    /// Stages and unstages shown before git has done them (`Predicted`).
+    predicted: Vec<Predicted>,
+    /// The stashes opened with `Tab`, by index.
+    pub stash_views: HashMap<usize, StashView>,
     /// The last operation's full output, for `$`.
     pub output: Vec<String>,
     /// A snapshot is being read; the timed refresh waits for it.
@@ -471,7 +672,7 @@ impl GitStatus {
             name,
             snap: None,
             diffs: HashMap::new(),
-            folded: [Section::Stashes, Section::Recent, Section::Operations].into_iter().collect(),
+            folded: [Section::Stashes, Section::Recent, Section::Tags, Section::Operations].into_iter().collect(),
             expanded: HashSet::new(),
             cursor: 0,
             anchor: None,
@@ -481,6 +682,11 @@ impl GitStatus {
             flags: Flags::default(),
             message: None,
             busy: None,
+            running: None,
+            queue: VecDeque::new(),
+            jobs: 0,
+            predicted: Vec::new(),
+            stash_views: HashMap::new(),
             output: Vec::new(),
             loading: false,
             reveal_operations: false,
@@ -528,7 +734,39 @@ impl GitStatus {
             return false;
         }
         self.read_shown = read;
+        // What this read saw is what git did: the guesses it settles go.
+        self.predicted.retain(|p| p.settled_by.is_none_or(|by| read < by));
         true
+    }
+
+    /// Numbers an operation about to run (or wait its turn), and -- when
+    /// it's a stage or an unstage -- moves its files on the page at once,
+    /// ahead of git: a file that `s` stages shows as staged as the key is
+    /// pressed, however long `git add` and the read after take.
+    pub fn next_job(&mut self, job: &Job) -> u64 {
+        self.jobs += 1;
+        if matches!(job, Job::Stage(_) | Job::Unstage(_)) {
+            self.predicted.push(Predicted { job: self.jobs, what: job.clone(), settled_by: None });
+            if let Some(snap) = self.snap.clone() {
+                self.replace_snapshot(snap);
+            }
+        }
+        self.jobs
+    }
+
+    /// Operation `job` has finished. Its guess is shown until a read
+    /// begun after now lands (an older one, still on its way, can't have
+    /// seen it); a guess for one that failed goes at once, and the read
+    /// that follows shows the files as they are.
+    pub fn job_finished(&mut self, job: u64, ok: bool) {
+        if ok {
+            let next_read = self.reads_asked + 1;
+            for p in self.predicted.iter_mut().filter(|p| p.job == job) {
+                p.settled_by = Some(next_read);
+            }
+        } else {
+            self.predicted.retain(|p| p.job != job);
+        }
     }
 
     /// The working tree's state, ahead of the rest of a snapshot: the
@@ -548,7 +786,17 @@ impl GitStatus {
         self.replace_snapshot(snap);
     }
 
-    fn replace_snapshot(&mut self, snap: Snapshot) {
+    fn replace_snapshot(&mut self, mut snap: Snapshot) {
+        for p in &self.predicted {
+            predict(&mut snap, &p.what);
+        }
+        // The stashes changed (one added or dropped, so the indices
+        // moved): what was opened isn't what's there now.
+        let stashes = |s: &Snapshot| s.stashes.iter().map(|st| (st.index, st.message.clone())).collect::<Vec<_>>();
+        if self.snap.as_ref().is_some_and(|old| stashes(old) != stashes(&snap)) {
+            self.stash_views.clear();
+            self.expanded.retain(|(section, _)| *section != Section::Stashes);
+        }
         let old_rows = self.rows();
         let before = old_rows.get(self.cursor).cloned();
         self.snap = Some(snap);
@@ -560,6 +808,7 @@ impl GitStatus {
         }
         let files: HashSet<(Section, String)> = rows.iter().filter_map(|r| match r {
             Row::File { section, path } => Some((*section, path.clone())),
+            Row::StashFile { index, path } => Some((Section::Stashes, stash_key(*index, path))),
             _ => None,
         }).collect();
         self.expanded.retain(|k| files.contains(k));
@@ -582,6 +831,18 @@ impl GitStatus {
         if self.expanded.contains(&(section, path.clone())) {
             let before = self.rows().get(self.cursor).cloned();
             self.diffs.insert((section, path), diff);
+            if let Some(before) = before {
+                let rows = self.rows();
+                self.cursor = find_again(&rows, &before).unwrap_or(self.cursor).min(rows.len().saturating_sub(1));
+            }
+        }
+    }
+
+    /// What stash `index` holds, read.
+    pub fn set_stash(&mut self, index: usize, view: StashView) {
+        if self.stash_views.contains_key(&index) {
+            let before = self.rows().get(self.cursor).cloned();
+            self.stash_views.insert(index, view);
             if let Some(before) = before {
                 let rows = self.rows();
                 self.cursor = find_again(&rows, &before).unwrap_or(self.cursor).min(rows.len().saturating_sub(1));
@@ -637,6 +898,9 @@ impl GitStatus {
         if !snap.recent.is_empty() {
             out.push(Section::Recent);
         }
+        if !snap.tags.is_empty() {
+            out.push(Section::Tags);
+        }
         if snap.worktrees.len() > 1 {
             out.push(Section::Worktrees);
         }
@@ -674,8 +938,26 @@ impl GitStatus {
                 continue;
             }
             match section {
-                Section::Stashes => rows.extend(snap.stashes.iter().map(|s| Row::Stash(s.index))),
+                Section::Stashes => {
+                    for stash in &snap.stashes {
+                        rows.push(Row::Stash(stash.index));
+                        let Some(StashView::Loaded(files)) = self.stash_views.get(&stash.index) else { continue };
+                        for file in files {
+                            let path = stash_file_path(file).to_string();
+                            let key = stash_key(stash.index, &path);
+                            rows.push(Row::StashFile { index: stash.index, path });
+                            if !self.expanded.contains(&(Section::Stashes, key.clone())) {
+                                continue;
+                            }
+                            for (h, hunk) in file.hunks.iter().enumerate() {
+                                rows.push(Row::Hunk { section: Section::Stashes, path: key.clone(), hunk: h });
+                                rows.extend((0..hunk.lines.len()).map(|line| Row::Line { section: Section::Stashes, path: key.clone(), hunk: h, line }));
+                            }
+                        }
+                    }
+                }
                 Section::Operations => rows.extend(snap.ops.iter().map(|o| Row::Op(o.time))),
+                Section::Tags => rows.extend(snap.tags.iter().take(TAGS_SHOWN).map(|t| Row::Tag(t.clone()))),
                 Section::Worktrees => rows.extend(snap.worktrees.iter().map(|w| Row::Worktree(w.path.clone()))),
                 Section::Unpulled | Section::Unpushed | Section::Recent => {
                     rows.extend(self.commits(section).iter().map(|c| Row::Commit { section, hash: c.hash.clone() }))
@@ -700,6 +982,11 @@ impl GitStatus {
     }
 
     fn diff(&self, section: Section, path: &str) -> Option<&FileDiff> {
+        if section == Section::Stashes {
+            let (index, path) = split_stash_key(path)?;
+            let Some(StashView::Loaded(files)) = self.stash_views.get(&index) else { return None };
+            return files.iter().find(|f| stash_file_path(f) == path);
+        }
         match self.diffs.get(&(section, path.to_string())) {
             Some(DiffState::Loaded(diff)) => Some(diff),
             _ => None,
@@ -792,10 +1079,15 @@ impl GitStatus {
             Key::Char('l') => self.open_menu(MenuKind::Log, None),
             Key::Char('r') => self.open_menu(MenuKind::Rebase, None),
             Key::Char('w') => self.open_menu(MenuKind::Worktree, None),
+            Key::Char('i') => match rows.get(self.cursor) {
+                Some(Row::File { section: Section::Untracked, path }) => self.open_menu(MenuKind::Ignore, Some(path.clone())),
+                _ => self.message("i ignores an untracked file -- put the cursor on one", false),
+            },
             Key::Char('?') | Key::Char('x') => self.open_menu(MenuKind::Help, None),
             Key::Char('.') => match rows.get(self.cursor) {
                 Some(Row::Commit { hash, .. }) => self.open_menu(MenuKind::CommitRow, Some(hash.clone())),
                 Some(Row::Stash(i)) => self.open_menu(MenuKind::StashRow, Some(i.to_string())),
+                Some(Row::Tag(name)) => self.open_menu(MenuKind::TagRow, Some(name.clone())),
                 _ => Action::None,
             },
             Key::Char('y') => match rows.get(self.cursor) {
@@ -844,7 +1136,32 @@ impl GitStatus {
                 }
                 Action::None
             }
-            Some(Row::File { section, path }) if section.has_diffs() => {
+            Some(Row::Stash(index)) => {
+                if self.stash_views.remove(&index).is_some() {
+                    let prefix = stash_key(index, "");
+                    self.expanded.retain(|(section, key)| !(*section == Section::Stashes && key.starts_with(&prefix)));
+                    return Action::None;
+                }
+                self.stash_views.insert(index, StashView::Loading);
+                Action::LoadStash(index)
+            }
+            Some(Row::StashFile { index, path }) => {
+                let key = (Section::Stashes, stash_key(index, &path));
+                if !self.expanded.remove(&key) {
+                    self.expanded.insert(key);
+                }
+                Action::None
+            }
+            Some(Row::Hunk { section: Section::Stashes, path, .. }) | Some(Row::Line { section: Section::Stashes, path, .. }) => {
+                self.expanded.remove(&(Section::Stashes, path.clone()));
+                self.anchor = None;
+                let rows = self.rows();
+                if let Some((index, file)) = split_stash_key(&path) {
+                    self.cursor = rows.iter().position(|r| *r == Row::StashFile { index, path: file.to_string() }).unwrap_or(self.cursor);
+                }
+                Action::None
+            }
+            Some(Row::File { section, path }) if section.opens() => {
                 let key = (section, path.clone());
                 if self.expanded.remove(&key) {
                     self.diffs.remove(&key);
@@ -855,7 +1172,7 @@ impl GitStatus {
                     Action::LoadDiff { section, path }
                 }
             }
-            Some(Row::File { .. }) => self.message("only unstaged and staged files have a diff to show", false),
+            Some(Row::File { .. }) => self.message("a conflicted file opens in the merge view -- Enter", false),
             Some(Row::Hunk { section, path, .. }) | Some(Row::Line { section, path, .. }) => {
                 self.expanded.remove(&(section, path.clone()));
                 self.diffs.remove(&(section, path.clone()));
@@ -873,9 +1190,10 @@ impl GitStatus {
             Some(Row::Section(_)) => self.toggle(rows),
             Some(Row::File { section: Section::Conflicted, .. }) => Action::OpenMergeView,
             Some(Row::File { path, .. }) => Action::OpenFile { path, line: None },
+            Some(Row::StashFile { path, .. }) => Action::OpenFile { path, line: None },
             Some(Row::Hunk { section, path, hunk }) => {
                 let line = self.diff(section, &path).and_then(|d| d.hunks.get(hunk)).map(|h| h.new_start.max(1));
-                Action::OpenFile { path, line }
+                Action::OpenFile { path: real_path(section, path), line }
             }
             Some(Row::Line { section, path, hunk, line }) => {
                 let at = self.diff(section, &path).and_then(|d| d.hunks.get(hunk)).and_then(|h| {
@@ -883,11 +1201,12 @@ impl GitStatus {
                     // the nearest line that is.
                     h.lines[..=line].iter().rev().find_map(|l| l.new_line).or(Some(h.new_start.max(1)))
                 });
-                Action::OpenFile { path, line: at }
+                Action::OpenFile { path: real_path(section, path), line: at }
             }
             Some(Row::Commit { hash, .. }) => self.open_menu(MenuKind::CommitRow, Some(hash)),
             Some(Row::Stash(i)) => self.open_menu(MenuKind::StashRow, Some(i.to_string())),
             Some(Row::Op(time)) => Action::PlanUndo(Some(time)),
+            Some(Row::Tag(name)) => self.open_menu(MenuKind::TagRow, Some(name)),
             Some(Row::Worktree(path)) => Action::OpenWorktree(path),
             None => Action::None,
         }
@@ -903,8 +1222,16 @@ impl GitStatus {
 
     fn stage(&mut self, rows: &[Row]) -> Action {
         let Some(row) = rows.get(self.cursor).cloned() else { return Action::None };
+        if let Some(why) = read_only(&row) {
+            return self.message(why, false);
+        }
         let section = row.section();
         match (row, section) {
+            // A new file's contents shown: it's staged whole.
+            (Row::Hunk { path, .. } | Row::Line { path, .. }, Some(Section::Untracked)) => {
+                self.anchor = None;
+                Action::Run(Job::Stage(vec![path]))
+            }
             (_, Some(Section::Staged)) => self.message("already staged -- S unstages", false),
             (Row::Section(s @ (Section::Untracked | Section::Unstaged | Section::Conflicted)), _) => {
                 let paths: Vec<String> = self.files(s).into_iter().map(|(_, p)| p).collect();
@@ -933,8 +1260,23 @@ impl GitStatus {
 
     fn discard(&mut self, rows: &[Row]) -> Action {
         let Some(row) = rows.get(self.cursor).cloned() else { return Action::None };
+        if let Some(why) = read_only(&row) {
+            return self.message(why, false);
+        }
         let section = row.section();
         let job = match (&row, section) {
+            (Row::Hunk { path, .. } | Row::Line { path, .. }, Some(Section::Untracked)) => {
+                self.anchor = None;
+                Job::Discard(vec![(path.clone(), true)])
+            }
+            (Row::Tag(name), _) => {
+                self.confirm = Some(Confirm {
+                    question: format!("Delete the tag {name}, here only?"),
+                    detail: Vec::new(),
+                    choices: vec![('y', "delete it".to_string(), Job::DeleteTag { name: name.clone(), remote: None })],
+                });
+                return Action::None;
+            }
             (Row::Stash(i), _) => {
                 self.confirm = Some(Confirm {
                     question: format!("Drop stash@{{{i}}}?"),
@@ -1004,6 +1346,11 @@ impl GitStatus {
     fn open_menu(&mut self, kind: MenuKind, target: Option<String>) -> Action {
         self.menu = Some(MenuState { kind, typed: String::new(), target });
         Action::None
+    }
+
+    /// A bisect is under way.
+    fn bisecting(&self) -> bool {
+        self.snap.as_ref().and_then(|s| s.in_progress.as_deref()).is_some_and(|op| op.starts_with("BISECT"))
     }
 
     fn staged_count(&self) -> usize {
@@ -1103,6 +1450,10 @@ impl GitStatus {
                             verb("c", "create & switch", "from HEAD"),
                             verb("n", "create", "stay here"),
                             verb("r", "rename", self.branch()),
+                            verb("s", "spin off…", match self.snap.as_ref().map(|s| s.unpushed.len()).unwrap_or(0) {
+                                0 => "nothing unpushed to move".to_string(),
+                                n => format!("{} onto a new branch", count(n, "unpushed commit")),
+                            }),
                             verb("m", "merge into this…", ""),
                             verb("R", "rebase onto…", ""),
                             danger(verb("D", "delete gone", if gone == 0 { "none".to_string() } else { count(gone, "branch") })),
@@ -1153,6 +1504,12 @@ impl GitStatus {
             MenuKind::Rebase => {
                 let suspended = self.snap.as_ref().and_then(|s| s.in_progress.clone());
                 let items = match &suspended {
+                    Some(_) if self.bisecting() => vec![
+                        verb("g", "good", "this commit doesn't have the problem"),
+                        verb("b", "bad", "this one has it"),
+                        verb("s", "skip", "can't tell here"),
+                        danger(verb("a", "end the bisect", "back where it started")),
+                    ],
                     Some(_) => vec![verb("c", "continue", "after resolving"), verb("s", "skip", "this commit"), danger(verb("a", "abort", "back to before")), verb("x", "resolve conflicts", "the merge view")],
                     None => vec![
                         verb("i", "interactively…", "reorder, reword, squash, drop"),
@@ -1175,6 +1532,7 @@ impl GitStatus {
                             verb("v", "revert", "a new commit undoing it"),
                             verb("b", "branch here…", ""),
                             verb("t", "tag here…", ""),
+                            verb("B", "bisect from here", "good here, bad at HEAD"),
                             danger(verb("r", "reset to here…", "soft / mixed / hard")),
                             verb("y", "copy hash", ""),
                         ],
@@ -1188,6 +1546,29 @@ impl GitStatus {
                     vec![verb("s", "soft", "keep index and files"), verb("m", "mixed", "keep files"), danger(verb("h", "hard", "discard everything since"))],
                 )],
             },
+            MenuKind::Ignore => {
+                let mut items = vec![verb("i", &ignore_pattern(&target), ".gitignore, for everyone")];
+                if let Some(ext) = extension_pattern(&target) {
+                    items.push(verb("e", &ext, ".gitignore, every one of them"));
+                }
+                items.push(verb("l", &ignore_pattern(&target), "just this clone (info/exclude)"));
+                Menu { title: format!("Ignore {target}"), groups: vec![(None, items)] }
+            }
+            MenuKind::TagRow => {
+                let remote = self.push_target().map(|t| t.0).unwrap_or_else(|| "origin".to_string());
+                Menu {
+                    title: format!("Tag {target}"),
+                    groups: vec![(
+                        None,
+                        vec![
+                            verb("p", "push", format!("to {remote}")),
+                            danger(verb("d", "delete", "here only")),
+                            danger(verb("D", "delete everywhere", format!("here and on {remote}"))),
+                            verb("y", "copy name", ""),
+                        ],
+                    )],
+                }
+            }
             MenuKind::Help => Menu {
                 title: "Git keys".to_string(),
                 groups: vec![
@@ -1212,6 +1593,7 @@ impl GitStatus {
                             verb("Tab", "fold / show diff", ""),
                             verb("s S", "stage / unstage", "file, hunk or lines"),
                             verb("d", "discard", "asks first"),
+                            verb("i", "ignore", "an untracked file"),
                             verb("V", "select lines", "in a diff"),
                             verb("a A", "stage all / unstage all", ""),
                             verb("Enter", "open / commit menu", ""),
@@ -1330,6 +1712,16 @@ impl GitStatus {
                 let old = self.branch();
                 self.input = Some(Input { label: format!("Rename {old} to"), text: old.clone(), purpose: InputPurpose::Rename(old) })
             }
+            (MenuKind::Branch, "s") => {
+                let Some(upstream) = self.upstream() else {
+                    return self.message("this branch has no upstream to put it back to -- spin off moves what isn't pushed", false);
+                };
+                if self.snap.as_ref().is_none_or(|s| s.unpushed.is_empty()) {
+                    return self.message("nothing here that isn't pushed -- nothing to spin off", false);
+                }
+                let from = self.branch();
+                self.input = Some(Input { label: format!("Move {from}'s unpushed commits to the new branch"), text: String::new(), purpose: InputPurpose::SpinOff { from, upstream } })
+            }
             (MenuKind::Branch, "m") => return Action::Pick(PickRef::Merge),
             (MenuKind::Branch, "R") | (MenuKind::Rebase, "o") => return Action::Pick(PickRef::Rebase),
             (MenuKind::Branch, "D") => {
@@ -1387,6 +1779,10 @@ impl GitStatus {
             (MenuKind::Worktree, "p") => return Action::Run(Job::WorktreePrune),
             (MenuKind::Log, "l") => return Action::OpenHistory,
             (MenuKind::Log, "c") => return Action::OpenCompare,
+            (MenuKind::Rebase, "g") if self.bisecting() => return Action::Run(Job::Bisect(BisectMark::Good)),
+            (MenuKind::Rebase, "b") if self.bisecting() => return Action::Run(Job::Bisect(BisectMark::Bad)),
+            (MenuKind::Rebase, "s") if self.bisecting() => return Action::Run(Job::Bisect(BisectMark::Skip)),
+            (MenuKind::Rebase, "a") if self.bisecting() => return Action::Run(Job::BisectReset),
             (MenuKind::Rebase, "c") => return Action::Run(Job::Continue),
             (MenuKind::Rebase, "s") => return Action::Run(Job::Skip),
             (MenuKind::Rebase, "a") => {
@@ -1414,6 +1810,35 @@ impl GitStatus {
             }
             (MenuKind::CommitRow, "r") => return self.open_menu(MenuKind::Reset, Some(target)),
             (MenuKind::CommitRow, "y") => return Action::Copy(target),
+            (MenuKind::CommitRow, "B") => return Action::Run(Job::BisectStart { good: target }),
+            (MenuKind::Ignore, k @ ("i" | "l")) => return Action::Run(Job::Ignore { pattern: ignore_pattern(&target), local: k == "l" }),
+            (MenuKind::Ignore, "e") => {
+                if let Some(pattern) = extension_pattern(&target) {
+                    return Action::Run(Job::Ignore { pattern, local: false });
+                }
+            }
+            (MenuKind::TagRow, k) => {
+                let remote = self.push_target().map(|t| t.0).unwrap_or_else(|| "origin".to_string());
+                match k {
+                    "p" => return Action::Run(Job::PushTag { remote, name: target }),
+                    "d" => {
+                        self.confirm = Some(Confirm {
+                            question: format!("Delete the tag {target}, here only?"),
+                            detail: Vec::new(),
+                            choices: vec![('y', "delete it".to_string(), Job::DeleteTag { name: target, remote: None })],
+                        })
+                    }
+                    "D" => {
+                        self.confirm = Some(Confirm {
+                            question: format!("Delete the tag {target} here and on {remote}? Anyone who fetched it keeps it."),
+                            detail: Vec::new(),
+                            choices: vec![('y', "delete it everywhere".to_string(), Job::DeleteTag { name: target, remote: Some(remote) })],
+                        })
+                    }
+                    "y" => return Action::Copy(target),
+                    _ => {}
+                }
+            }
             (MenuKind::Reset, "s") => return Action::Run(Job::Reset { target, mode: ResetMode::Soft }),
             (MenuKind::Reset, "m") => return Action::Run(Job::Reset { target, mode: ResetMode::Mixed }),
             (MenuKind::Reset, "h") => {
@@ -1501,6 +1926,7 @@ impl GitStatus {
                     InputPurpose::StashMessage(options) => Action::Run(Job::Stash(StashOptions { message: (!text.is_empty()).then_some(text), ..options })),
                     InputPurpose::BranchAt(hash) => Action::Run(Job::Branch { name: text, start: Some(hash), switch: false }),
                     InputPurpose::TagAt(hash) => Action::Run(Job::Tag { name: text, at: hash }),
+                    InputPurpose::SpinOff { from, upstream } => Action::Run(Job::SpinOff { name: text, from, upstream }),
                     InputPurpose::NewWorktree => {
                         let path = fenix_git::default_worktree_path(&self.root, &text);
                         Action::Run(Job::WorktreeAdd { branch: text, path })
@@ -1680,12 +2106,17 @@ pub fn layout(page: &GitStatus, cols: usize) -> Page {
     if let Some(op) = &snap.in_progress {
         y += 1;
         let x = g.put(y, left, op, Role::Bad) + 2;
-        g.put(y, x, "r c continue · r a abort · r x resolve", Role::Muted);
+        let keys = if page.bisecting() { "r g good · r b bad · r s skip · r a end" } else { "r c continue · r a abort · r x resolve" };
+        g.put(y, x, keys, Role::Muted);
         y += 1;
     }
     if let Some(busy) = &page.busy {
         y += 1;
-        g.put(y, left, &format!("… {busy}"), Role::Accent);
+        let then = match page.queue.len() {
+            0 => String::new(),
+            n => format!("  · then {n} more"),
+        };
+        g.put(y, left, &fit(&format!("… {busy}{then}"), width), Role::Accent);
         y += 1;
     } else if let Some((text, failed)) = &page.message {
         y += 1;
@@ -1735,6 +2166,7 @@ pub fn layout(page: &GitStatus, cols: usize) -> Page {
                     Section::Recent => snap.recent.len(),
                     Section::Operations => snap.ops.len(),
                     Section::Worktrees => snap.worktrees.len(),
+                    Section::Tags => snap.tags.len(),
                     s => files_in(snap, *s).len(),
                 };
                 let x = g.put(y, left + 1, if folded { "▸" } else { "▾" }, Role::Muted) + 1;
@@ -1754,7 +2186,7 @@ pub fn layout(page: &GitStatus, cols: usize) -> Page {
             Row::File { section, path } => {
                 let letter = files_in(snap, *section).into_iter().find(|(_, p)| p == path).map(|(l, _)| l).unwrap_or(' ');
                 let open = page.expanded.contains(&(*section, path.clone()));
-                let x = if section.has_diffs() { g.put(y, left + 2, if open { "▾" } else { "▸" }, Role::Muted) + 1 } else { left + 4 };
+                let x = if section.opens() { g.put(y, left + 2, if open { "▾" } else { "▸" }, Role::Muted) + 1 } else { left + 4 };
                 let role = match letter {
                     'A' => Role::Good,
                     'D' | 'C' => Role::Bad,
@@ -1822,8 +2254,45 @@ pub fn layout(page: &GitStatus, cols: usize) -> Page {
             }
             Row::Stash(index) => {
                 let message = snap.stashes.iter().find(|s| s.index == *index).map(|s| s.message.as_str()).unwrap_or("");
+                let view = page.stash_views.get(index);
+                g.put(y, left + 2, if view.is_some() { "▾" } else { "▸" }, Role::Muted);
                 let x = g.put(y, left + 4, &format!("stash@{{{index}}}"), Role::Accent) + 2;
                 g.put(y, x, &fit(message, (left + width).saturating_sub(x)), Role::Text);
+                let note = match view {
+                    Some(StashView::Loading) => Some("reading the stash…".to_string()),
+                    Some(StashView::Empty(why)) => Some(why.clone()),
+                    _ => None,
+                };
+                if let Some(note) = note {
+                    g.put(y + 1, left + 6, &note, Role::Muted);
+                    y += 1;
+                }
+            }
+            Row::StashFile { index, path } => {
+                let key = stash_key(*index, path);
+                let file = page.diff(Section::Stashes, &key);
+                let open = page.expanded.contains(&(Section::Stashes, key));
+                let x = g.put(y, left + 4, if open { "▾" } else { "▸" }, Role::Muted) + 1;
+                let letter = file.map(stash_file_letter).unwrap_or('M');
+                let role = match letter {
+                    'A' => Role::Good,
+                    'D' => Role::Bad,
+                    _ => Role::Warn,
+                };
+                let x = g.chip(y, x, &format!(" {letter} "), role, Chip::Status(role)) + 1;
+                g.put(y, x, &fit(path, (left + width).saturating_sub(x + 14)), Role::Text);
+                if let Some(d) = file {
+                    let add = d.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Added).count();
+                    let del = d.hunks.iter().flat_map(|h| &h.lines).filter(|l| l.kind == LineKind::Removed).count();
+                    let (text_add, text_del) = (format!("+{add}"), format!("−{del}"));
+                    let xd = (left + width - 1).saturating_sub(text_del.chars().count());
+                    g.put(y, xd, &text_del, Role::Bad);
+                    g.put(y, xd.saturating_sub(text_add.len() + 1), &text_add, Role::Good);
+                    if d.is_binary && open {
+                        g.put(y + 1, left + 8, "a binary file -- no text to show", Role::Muted);
+                        y += 1;
+                    }
+                }
             }
             Row::Worktree(path) => {
                 if let Some(w) = snap.worktrees.iter().find(|w| &w.path == path) {
@@ -1839,6 +2308,9 @@ pub fn layout(page: &GitStatus, cols: usize) -> Page {
                         g.put(y, x, "this one", Role::Muted);
                     }
                 }
+            }
+            Row::Tag(name) => {
+                g.put(y, left + 4, &fit(name, width.saturating_sub(4)), Role::Accent);
             }
             Row::Op(time) => {
                 if let Some(op) = snap.ops.iter().find(|o| o.time == *time) {
@@ -2064,6 +2536,75 @@ mod tests {
         assert!(!p.take_read(first), "the first read, landing late");
     }
 
+    fn section_paths(p: &GitStatus, section: Section) -> Vec<String> {
+        files_in(p.snap.as_ref().unwrap(), section).into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// A file `s` stages is in Staged as the key is pressed, before git
+    /// has run -- and stays there through a read that began too early to
+    /// see it, until one begun after it finished lands.
+    #[test]
+    fn a_staged_file_moves_at_once_and_stays_until_a_later_read_lands() {
+        let mut p = page();
+        let early = p.begin_read();
+        let job = p.next_job(&Job::Stage(vec!["src/a.rs".into(), "new.txt".into()]));
+        assert!(section_paths(&p, Section::Staged).contains(&"src/a.rs".to_string()), "staged at once");
+        assert!(section_paths(&p, Section::Staged).contains(&"new.txt".to_string()), "an untracked file too");
+        assert!(!section_paths(&p, Section::Unstaged).contains(&"src/a.rs".to_string()));
+        assert_eq!(p.snap.as_ref().unwrap().stats.get(&(true, "src/a.rs".to_string())), Some(&(3, 1)), "its counts went with it");
+
+        // The read begun before the job lands, git not having run yet.
+        let unchanged = snapshot();
+        assert!(p.take_read(early));
+        p.set_files(unchanged.status.clone(), unchanged.files.clone());
+        assert!(section_paths(&p, Section::Staged).contains(&"src/a.rs".to_string()), "a read from before can't undo the guess");
+
+        p.job_finished(job, true);
+        let after = p.begin_read();
+        let mut files = unchanged.files.clone();
+        files.retain(|f| f.path != "new.txt");
+        files.iter_mut().filter(|f| f.path == "src/a.rs").for_each(|f| (f.index_status, f.worktree_status) = ('M', '.'));
+        assert!(p.take_read(after));
+        p.set_files(unchanged.status.clone(), files);
+        assert!(section_paths(&p, Section::Staged).contains(&"src/a.rs".to_string()));
+        assert!(!section_paths(&p, Section::Staged).contains(&"new.txt".to_string()), "what git says, once it's had its say");
+    }
+
+    #[test]
+    fn a_failed_stage_s_guess_goes_with_the_next_read() {
+        let mut p = page();
+        let job = p.next_job(&Job::Unstage(vec!["README.md".into()]));
+        assert!(section_paths(&p, Section::Unstaged).contains(&"README.md".to_string()), "unstaged at once");
+        p.job_finished(job, false);
+        let read = p.begin_read();
+        assert!(p.take_read(read));
+        let snap = snapshot();
+        p.set_files(snap.status, snap.files);
+        assert!(section_paths(&p, Section::Staged).contains(&"README.md".to_string()), "back where git has it");
+    }
+
+    #[test]
+    fn only_certain_moves_are_guessed() {
+        let mut snap = Snapshot {
+            files: vec![file("both.rs", 'M', 'M'), file("conflict.rs", 'U', 'U'), file("renamed.rs", 'R', '.'), file("dir/", '?', '?'), file("gone.rs", 'A', 'D'), file("new.rs", 'A', 'M')],
+            ..Default::default()
+        };
+        predict(&mut snap, &Job::Stage(vec!["both.rs".into(), "conflict.rs".into(), "dir/".into(), "gone.rs".into()]));
+        let state = |snap: &Snapshot, path: &str| snap.files.iter().find(|f| f.path == path).map(|f| (f.index_status, f.worktree_status));
+        assert_eq!(state(&snap, "both.rs"), Some(('M', '.')), "all of it staged");
+        assert_eq!(state(&snap, "conflict.rs"), Some(('U', 'U')), "a conflict waits for git");
+        assert_eq!(state(&snap, "dir/"), Some(('?', '?')), "a folder becomes its files: waits");
+        assert_eq!(state(&snap, "gone.rs"), None, "added then deleted: nothing left");
+        let staged = snap.clone();
+        predict(&mut snap, &Job::Stage(vec!["both.rs".into()]));
+        assert_eq!(snap.files, staged.files, "the same again changes nothing");
+
+        predict(&mut snap, &Job::Unstage(vec!["renamed.rs".into(), "new.rs".into(), "both.rs".into()]));
+        assert_eq!(state(&snap, "renamed.rs"), Some(('R', '.')), "a rename waits for git");
+        assert_eq!(state(&snap, "new.rs"), Some(('?', '?')), "a new file unstaged is untracked");
+        assert_eq!(state(&snap, "both.rs"), Some(('.', 'M')));
+    }
+
     fn file(path: &str, index: char, worktree: char) -> FileEntry {
         FileEntry { path: path.to_string(), index_status: index, worktree_status: worktree }
     }
@@ -2089,6 +2630,7 @@ mod tests {
             gone: vec!["feature/old".into()],
             ops: Vec::new(),
             worktrees: Vec::new(),
+            tags: vec!["v1.6.0".into(), "v1.5.0".into()],
         }
     }
 
