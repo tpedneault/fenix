@@ -978,7 +978,12 @@ README has its keys.
   with `Tab`. `Tab` on a file opens its diff inline, under its name;
   `s`/`S` stage and unstage a file, a hunk, or -- with `V` over some
   diff lines -- just those lines, and `d` discards (asking first; an
-  untracked file is named as deleted). `Enter` opens the file at the
+  untracked file is named as deleted). `Tab` on a new file shows what's
+  in it, on a new folder which files, and on a stash its files -- and
+  on one of those, its diff -- so a stash is looked at before it's
+  applied. `i` on a new file ignores it: in `.gitignore`, every file of
+  its kind (`*.log`), or just in this clone (`info/exclude`). A Tags
+  section lists the newest tags; `.` on one pushes or deletes it. `Enter` opens the file at the
   line. Every verb with more than one form is a menu that opens under
   the row you're on: `c` commit (commit, amend, extend, reword, fixup,
   fixup-and-squash; flags `-a` all tracked, `-s` sign-off, `-n` skip
@@ -986,12 +991,19 @@ README has its keys.
   that would replace commits on the remote shows exactly which, and
   offers `--force-with-lease`), `p` pull (rebase, merge, fetch), `b`
   branch (switch, create, rename, merge in, rebase onto, delete branches
-  whose upstream is gone), `z` stash (everything, with untracked, staged
+  whose upstream is gone, and spin off -- the commits not pushed yet
+  onto a new branch, this one back to its upstream: for "I committed on
+  main"), `z` stash (everything, with untracked, staged
   only, this file), `l` log, `r` rebase (continue/skip/abort while one
   is suspended). `Enter` on a commit is its own menu: fix it up with
   what's staged (folded in at once by an autosquash rebase), reword,
-  revert, branch or tag there, reset to it. Operations run off the UI
-  thread, one at a time; the page says what's running and how it ended,
+  revert, branch or tag there, reset to it, or bisect from it (good
+  there, bad at HEAD; while it runs, `r g`/`r b`/`r s` mark each commit
+  git checks out and say how many steps are left, then name the first
+  bad one, and `r a` ends it). Operations run off the UI
+  thread, one at a time, in the order you ask for them (a file staged
+  moves to Staged as you press `s`, before git has run); the page says
+  what's running, how many wait, and how each ended,
   and `$` shows the full output. It refreshes itself every couple of
   seconds while it's visible.
   **Every operation is logged, and `U` takes the last one back** --

@@ -34,6 +34,25 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   click. `keys.option_as_alt` says which Option keys are Alt (the left,
   unless you say); the others type your layout's characters.
 
+- The Git page shows what's in a new file, a new folder, or a stash
+  before you act on it: `Tab` on a new file shows its contents, on a
+  new folder its files, and on a stash the files it holds -- then a
+  file's diff -- untracked ones included.
+- `i` on a new file on the Git page ignores it -- in `.gitignore`, every
+  file of its kind (`*.log`), or just in this clone (`info/exclude`);
+  `U` takes it back out.
+- Spin off (`b s` on the Git page): the commits not pushed yet move to a
+  new branch, and the one you were on goes back to its upstream -- for
+  "I committed on main". One step in the operation log, so `U` puts it
+  back.
+- Bisect: `B` on a commit (Git or Log page) starts one, good there and
+  bad at HEAD; `r g` / `r b` / `r s` on the Git page mark each commit
+  git checks out, the page says how many steps are left and then names
+  the first bad commit, and `r a` ends it.
+- A Tags section on the Git page, the newest first: `.` on a tag pushes
+  it or deletes it, here or on the remote too; a tag deleted here comes
+  back with `U`.
+
 ### Changed
 
 - A new workspace (`SPC TAB n`) starts on a Home of its own, not on the
@@ -47,6 +66,26 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   well over a second on Windows). Operations in quick succession show
   each result as it lands, not only the last. The seven-pane panel
   (`[git] layout = panes`) reads its panes side by side too.
+- Staging, committing and switching branch don't wait on `git` any
+  more than they must, which shows most on Windows:
+  - `s` and `S` on the Git page move the file between Unstaged and
+    Staged as you press them; git's own answer replaces the guess once
+    it's in.
+  - An operation asked for while another runs is done next (the page
+    says how many are waiting) instead of being refused, so `s` on file
+    after file stages them all.
+  - Staging a file starts 3 `git` processes instead of 8, and waits for
+    just one: what the operation log records is read while it runs, and
+    the repository's git folder is looked up once, not on every
+    operation.
+  - A commit runs in the background: hooks and signing no longer freeze
+    the editor, and `Enter` again while it runs doesn't commit twice.
+  - Switching branch (`SPC g w`, `b b` on the Git page) runs in the
+    background too, with the new branch's name on the page and the
+    modeline at once; the branch picker reads its four lists side by
+    side.
+  - An operation that finds the index locked for a moment by another
+    `git` tries again instead of failing.
 
 ### Fixed
 

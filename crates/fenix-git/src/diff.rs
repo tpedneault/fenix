@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::process::run_action;
+use crate::process::{run_action, run_lines};
 
 /// A tracked file's diff -- `staged` selects `--cached` (the diff
 /// between the index and `HEAD`) vs. the working-tree diff (index vs.
@@ -42,10 +42,53 @@ pub fn stash_diff(repo: &Path, index: usize) -> Result<String, String> {
     run_action(repo, &["stash".to_string(), "show".to_string(), "-p".to_string(), "--no-color".to_string(), format!("stash@{{{index}}}")])
 }
 
+/// Everything a stash holds, as a patch -- the untracked files it took
+/// too (`--include-untracked`, git 2.32 on), else only the tracked
+/// changes.
+pub fn stash_contents(repo: &Path, index: usize) -> Result<String, String> {
+    let stash = format!("stash@{{{index}}}");
+    let args = |untracked: bool| {
+        let mut args = vec!["stash".to_string(), "show".to_string(), "-p".to_string(), "--no-color".to_string()];
+        if untracked {
+            args.push("--include-untracked".to_string());
+        }
+        args.push(stash.clone());
+        args
+    };
+    run_action(repo, &args(true)).or_else(|_| run_action(repo, &args(false)))
+}
+
+/// The untracked files under the untracked folder `dir`, ignores
+/// respected.
+pub fn untracked_in(repo: &Path, dir: &str) -> Vec<String> {
+    run_lines(repo, &["ls-files", "--others", "--exclude-standard", "--", dir])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::{git, init_repo, TempDir};
+
+    #[test]
+    fn a_new_file_and_a_stash_with_one_are_shown_whole() {
+        let dir = TempDir::new("diff_untracked");
+        init_repo(dir.path());
+        dir.write("a.txt", "one\n");
+        git(dir.path(), &["add", "."]);
+        git(dir.path(), &["commit", "-q", "-m", "initial"]);
+        dir.write("new.txt", "fresh\nlines\n");
+        let diff = crate::untracked_diff(dir.path(), "new.txt").unwrap();
+        assert!(diff.contains("+fresh") && diff.contains("+lines"), "{diff}");
+        std::fs::create_dir_all(dir.path().join("notes")).unwrap();
+        dir.write("notes/x.md", "x\n");
+        assert_eq!(untracked_in(dir.path(), "notes/"), ["notes/x.md"]);
+
+        dir.write("a.txt", "two\n");
+        git(dir.path(), &["stash", "push", "-q", "--include-untracked"]);
+        let stash = stash_contents(dir.path(), 0).unwrap();
+        assert!(stash.contains("+two"), "{stash}");
+        assert!(stash.contains("+fresh"), "the untracked file it took, too:\n{stash}");
+    }
 
     #[test]
     fn file_diff_shows_an_unstaged_change() {

@@ -500,10 +500,16 @@ impl App {
     /// one you left most recently first.
     pub(crate) fn start_switch_picker(&mut self) {
         let root = self.git_action_repo_root();
-        let local = fenix_git::list_branches(&root);
-        let ages = fenix_git::branch_ages(&root);
+        // Four `git` reads, side by side: the picker waits for the
+        // slowest, not for all of them one after another.
+        let (local, ages, recent, remote) = std::thread::scope(|s| {
+            let ages = s.spawn(|| fenix_git::branch_ages(&root));
+            let recent = s.spawn(|| fenix_git::branches_by_recency(&root));
+            let remote = s.spawn(|| fenix_git::list_remote_branches(&root));
+            (fenix_git::list_branches(&root), ages.join().unwrap_or_default(), recent.join().unwrap_or_default(), remote.join().unwrap_or_default())
+        });
         let mut candidates = Vec::new();
-        for name in fenix_git::branches_by_recency(&root) {
+        for name in recent {
             let Some(branch) = local.iter().find(|b| b.name == name) else { continue };
             if branch.current {
                 continue;
@@ -519,7 +525,7 @@ impl App {
             }
             candidates.push(fenix_picker::Candidate::new(label, name));
         }
-        for remote in fenix_git::list_remote_branches(&root) {
+        for remote in remote {
             let short = remote.split_once('/').map(|(_, b)| b.to_string()).unwrap_or_default();
             if short != "HEAD" && !short.is_empty() && !local.iter().any(|b| b.name == short) {
                 candidates.push(fenix_picker::Candidate::new(format!("{remote}  · remote"), remote));
@@ -535,74 +541,149 @@ impl App {
     /// Switches to `branch`; a remote branch (`origin/x`) becomes a local
     /// `x` tracking it. When local changes are in the way, asks whether to
     /// stash them; changes stashed when leaving this branch come back.
+    ///
+    /// Off the UI thread -- a checkout of a big tree, and the reads and
+    /// log around it, take a while on Windows -- with the branch's name on
+    /// the page and the modeline as soon as it's asked for.
     pub(crate) fn git_switch_to(&mut self, branch: &str) {
-        let root = self.git_action_repo_root();
-        let remotes = fenix_git::remotes(&root);
-        let local = match branch.split_once('/') {
-            Some((remote, rest)) if remotes.iter().any(|r| r == remote) => rest.to_string(),
-            _ => branch.to_string(),
-        };
-        let back = oplog::current_branch(&root);
-        let result = oplog::logged(&root, &format!("switch to {local}"), || fenix_git::checkout_branch(&root, &local), move |_| match back {
-            Some(branch) => Undo::Switch(branch),
-            None => Undo::Not("HEAD was detached".to_string()),
-        });
-        match result {
-            Err(err) if err.contains("would be overwritten") || err.contains("commit your changes or stash them") => {
-                self.git_confirm = Some(GitConfirmAction::SwitchWithStash { branch: local });
-            }
-            // Checked out in another worktree: go there instead.
-            Err(err) if fenix_git::checked_out_elsewhere(&err).is_some() => {
-                let path = fenix_git::checked_out_elsewhere(&err).unwrap_or_default();
-                self.open_project(path.clone(), None, false);
-                self.set_message(format!("{local} is checked out in {} -- opened that worktree", path.display()));
-            }
-            result => {
-                let ok = result.is_ok();
-                self.run_git_operation(&format!("switch to {local}"), result);
-                if ok {
-                    self.bring_back_stash(&root, &local);
-                }
-            }
-        }
+        self.git_switch(branch, false);
     }
 
     /// Stashes the local changes (untracked included), labelled so they
     /// can come back, then switches.
     pub(super) fn git_switch_stashing(&mut self, branch: &str) {
+        self.git_switch(branch, true);
+    }
+
+    fn git_switch(&mut self, branch: &str, stash_first: bool) {
         let root = self.git_action_repo_root();
-        let from = oplog::current_branch(&root).unwrap_or_else(|| "HEAD".to_string());
-        let options = fenix_git::StashOptions { message: Some(format!("fenix: left {from} for {branch}")), include_untracked: true, ..Default::default() };
-        let stashed = oplog::logged(&root, &format!("stash, leaving {from}"), || fenix_git::stash_with(&root, &options), |r| match r {
-            Ok(_) => Undo::PopStash(oplog::rev(&root, "stash@{0}")),
+        let shown = branch.split_once('/').filter(|_| branch.starts_with("origin/")).map(|(_, rest)| rest).unwrap_or(branch).to_string();
+        self.show_branch_early(&root, &shown);
+        self.set_message(format!("switching to {shown}…"));
+        let branch = branch.to_string();
+        self.page_spawn(move |send| {
+            let (local, outcome) = switch_branch(&root, &branch, stash_first);
+            send(PageEvent::GitSwitched { root, branch: local, outcome });
+        });
+    }
+
+    /// The branch being switched to, on the Git pages of `root` and the
+    /// modeline, before git has switched: what the read after the switch
+    /// sees replaces it -- the old name again, if it didn't happen.
+    fn show_branch_early(&mut self, root: &Path, branch: &str) {
+        if let Some(chrome) = self.chrome_git.as_mut().filter(|c| c.root == root) {
+            chrome.branch = branch.to_string();
+        }
+        for state in self.pages.values_mut() {
+            if let PageModel::Git(g) = &mut state.model {
+                if g.root == root {
+                    if let Some(status) = g.snap.as_mut().and_then(|s| s.status.as_mut()) {
+                        status.branch = branch.to_string();
+                        state.stale = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// A switch `git_switch` ran, finished.
+    pub(super) fn apply_git_switched(&mut self, root: PathBuf, local: String, outcome: Switched) {
+        match outcome {
+            Switched::InTheWay => {
+                self.git_confirm = Some(GitConfirmAction::SwitchWithStash { branch: local });
+                self.refresh_git_pages(false);
+            }
+            // Checked out in another worktree: go there instead.
+            Switched::Elsewhere(path) => {
+                self.refresh_git_pages(false);
+                self.open_project(path.clone(), None, false);
+                self.set_message(format!("{local} is checked out in {} -- opened that worktree", path.display()));
+            }
+            Switched::StashFailed(err) => {
+                self.refresh_git_pages(false);
+                self.set_error(format!("couldn't stash: {}", err.lines().next().unwrap_or("")));
+            }
+            Switched::Done { result, brought_back } => {
+                self.run_git_operation_in(&root, &format!("switch to {local}"), result);
+                match brought_back {
+                    None => {}
+                    Some((Ok(_), _)) => self.set_message(format!("switched to {local} and brought back the changes you left on it")),
+                    Some((Err(err), commit)) => self.set_error(format!(
+                        "switched to {local}, but the changes left on it didn't apply cleanly ({}) -- they're still in stash {}",
+                        err.lines().next().unwrap_or(""),
+                        &commit[..7.min(commit.len())]
+                    )),
+                }
+            }
+        }
+        self.wake_caret();
+    }
+}
+
+/// How a switch of branch (`App::git_switch`) went.
+#[derive(Debug)]
+pub(crate) enum Switched {
+    /// Local changes are in the way: ask whether to stash them.
+    InTheWay,
+    /// The branch is checked out in another worktree, here.
+    Elsewhere(PathBuf),
+    /// Stashing first didn't work.
+    StashFailed(String),
+    /// The switch ran: how it went, and -- when it worked and there were
+    /// changes left on the branch -- how bringing them back went, with
+    /// the stash's commit.
+    Done { result: Result<String, String>, brought_back: Option<(Result<String, String>, String)> },
+}
+
+/// Switches `root` to `branch` (a remote one becomes a local one
+/// tracking it), first stashing the local changes when `stash_first`;
+/// returns the local branch's name and how it went. Off the UI thread.
+fn switch_branch(root: &Path, branch: &str, stash_first: bool) -> (String, Switched) {
+    let (remotes, from) = std::thread::scope(|s| {
+        let from = s.spawn(|| oplog::current_branch(root));
+        (fenix_git::remotes(root), from.join().unwrap_or_default())
+    });
+    let local = match branch.split_once('/') {
+        Some((remote, rest)) if remotes.iter().any(|r| r == remote) => rest.to_string(),
+        _ => branch.to_string(),
+    };
+    if stash_first {
+        let from = from.clone().unwrap_or_else(|| "HEAD".to_string());
+        let options = fenix_git::StashOptions { message: Some(format!("fenix: left {from} for {local}")), include_untracked: true, ..Default::default() };
+        let stashed = oplog::logged_keeping_head(root, &format!("stash, leaving {from}"), || fenix_git::stash_with(root, &options), |r| match r {
+            Ok(_) => Undo::PopStash(oplog::rev(root, "stash@{0}")),
             Err(_) => Undo::Not("nothing was stashed".to_string()),
         });
         if let Err(err) = stashed {
-            self.set_error(format!("couldn't stash: {}", err.lines().next().unwrap_or("")));
-            return;
+            return (local, Switched::StashFailed(err));
         }
-        self.git_switch_to(branch);
     }
+    let back = from;
+    let result = oplog::logged(root, &format!("switch to {local}"), || fenix_git::checkout_branch(root, &local), move |_| match back {
+        Some(branch) => Undo::Switch(branch),
+        None => Undo::Not("HEAD was detached".to_string()),
+    });
+    let outcome = match result {
+        Err(err) if err.contains("would be overwritten") || err.contains("commit your changes or stash them") => Switched::InTheWay,
+        Err(err) if fenix_git::checked_out_elsewhere(&err).is_some() => Switched::Elsewhere(fenix_git::checked_out_elsewhere(&err).unwrap_or_default()),
+        result => {
+            let brought_back = if result.is_ok() { bring_back_stash(root, &local) } else { None };
+            Switched::Done { result, brought_back }
+        }
+    };
+    (local, outcome)
+}
 
-    /// Pops the changes stashed when `branch` was last left for another,
-    /// if there are any.
-    fn bring_back_stash(&mut self, root: &Path, branch: &str) {
-        let tag = format!("fenix: left {branch} for ");
-        let Some(stash) = fenix_git::list_stashes(root).into_iter().find(|s| s.message.contains(&tag)) else { return };
-        let commit = oplog::rev(root, &format!("stash@{{{}}}", stash.index));
-        let result = oplog::logged(root, &format!("bring back the changes left on {branch}"), || fenix_git::stash_pop(root, stash.index), |_| {
-            Undo::Not("the changes went into your files -- stash them again to take them back".to_string())
-        });
-        match result {
-            Ok(_) => self.set_message(format!("switched to {branch} and brought back the changes you left on it")),
-            Err(err) => self.set_error(format!(
-                "switched to {branch}, but the changes left on it didn't apply cleanly ({}) -- they're still in stash {}",
-                err.lines().next().unwrap_or(""),
-                &commit[..7.min(commit.len())]
-            )),
-        }
-        self.git_refresh_all_views();
-    }
+/// Pops the changes stashed when `branch` was last left for another, if
+/// there are any: how that went, and the stash's commit.
+fn bring_back_stash(root: &Path, branch: &str) -> Option<(Result<String, String>, String)> {
+    let tag = format!("fenix: left {branch} for ");
+    let stash = fenix_git::list_stashes(root).into_iter().find(|s| s.message.contains(&tag))?;
+    let commit = oplog::rev(root, &format!("stash@{{{}}}", stash.index));
+    let result = oplog::logged_keeping_head(root, &format!("bring back the changes left on {branch}"), || fenix_git::stash_pop(root, stash.index), |_| {
+        Undo::Not("the changes went into your files -- stash them again to take them back".to_string())
+    });
+    Some((result, commit))
 }
 
 #[cfg(test)]

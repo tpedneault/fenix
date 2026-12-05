@@ -46,6 +46,14 @@ pub enum Undo {
     /// reversed, saved as a blob, applied forward again -- so other edits
     /// to the same file since don't get in the way.
     ApplyPatch(String),
+    /// Take an ignore pattern back out (of `info/exclude` when
+    /// `local`, else `.gitignore`).
+    Unignore { pattern: String, local: bool },
+    /// Undo a spin-off: `from` back to `was`, switched back to, and the
+    /// new branch `name` deleted.
+    SpinOff { name: String, from: String, was: String },
+    /// Recreate a deleted tag where it pointed.
+    CreateTag { name: String, at: String },
     /// Nothing to undo locally, and why.
     Not(String),
 }
@@ -95,6 +103,9 @@ impl Undo {
                 v
             }
             Undo::ApplyPatch(blob) => vec!["apply-patch".into(), blob.clone()],
+            Undo::Unignore { pattern, local } => vec!["unignore".into(), pattern.clone(), if *local { "local" } else { "shared" }.into()],
+            Undo::SpinOff { name, from, was } => vec!["spin-off".into(), name.clone(), from.clone(), was.clone()],
+            Undo::CreateTag { name, at } => vec!["create-tag".into(), name.clone(), at.clone()],
             Undo::Not(why) => vec!["not".into(), why.clone()],
         };
         parts.iter().map(|p| clean(p)).collect::<Vec<_>>().join(&SUB.to_string())
@@ -116,6 +127,9 @@ impl Undo {
             "store-stash" => Undo::StoreStash { commit: arg(1)?, message: arg(2).unwrap_or_default() },
             "restore" => Undo::Restore { saved: opt(1), files: parts[2..].chunks(2).filter(|c| c.len() == 2).map(|c| (c[0].to_string(), c[1].to_string())).collect() },
             "apply-patch" => Undo::ApplyPatch(arg(1)?),
+            "unignore" => Undo::Unignore { pattern: arg(1)?, local: arg(2).as_deref() == Some("local") },
+            "spin-off" => Undo::SpinOff { name: arg(1)?, from: arg(2)?, was: arg(3)? },
+            "create-tag" => Undo::CreateTag { name: arg(1)?, at: arg(2)? },
             "not" => Undo::Not(arg(1).unwrap_or_default()),
             _ => return None,
         })
@@ -154,8 +168,25 @@ impl Entry {
     }
 }
 
+/// The repository's git dir, asked of `git` once per repository: every
+/// logged operation reads and writes the log, and a `git` run for each
+/// was two process starts per operation -- slow on Windows.
 fn git_dir(repo: &Path) -> Option<PathBuf> {
-    run_lines(repo, &["rev-parse", "--absolute-git-dir"]).into_iter().next().map(|dir| crate::disk::from_git(repo, &dir))
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static DIRS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let dirs = DIRS.get_or_init(Default::default);
+    if let Some(dir) = dirs.lock().ok().and_then(|d| d.get(repo).cloned()) {
+        // Gone (the repository deleted, or made again): asked again.
+        if crate::disk::is_dir(&dir) {
+            return Some(dir);
+        }
+    }
+    let dir = run_lines(repo, &["rev-parse", "--absolute-git-dir"]).into_iter().next().map(|dir| crate::disk::from_git(repo, &dir))?;
+    if let Ok(mut dirs) = dirs.lock() {
+        dirs.insert(repo.to_path_buf(), dir.clone());
+    }
+    Some(dir)
 }
 
 fn log_path(repo: &Path) -> Option<PathBuf> {
@@ -197,28 +228,65 @@ pub fn record(repo: &Path, entry: &Entry) -> Result<(), String> {
     crate::disk::append_line(&path, &entry.encode()).map_err(|e| e.to_string())
 }
 
+/// Where a repository stood before an operation: what the log records
+/// as its "before".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Start {
+    /// HEAD's commit, or empty in a repository with none yet.
+    pub head: String,
+    /// The checked-out branch, `None` when HEAD is detached.
+    pub branch: Option<String>,
+}
+
+impl Start {
+    /// Both read side by side: two `git` runs, waited for as one.
+    pub fn read(repo: &Path) -> Start {
+        std::thread::scope(|s| {
+            let branch = s.spawn(|| current_branch(repo));
+            let head = rev(repo, "HEAD");
+            Start { head, branch: branch.join().unwrap_or_default() }
+        })
+    }
+}
+
 /// Runs an operation and logs it. `undo` is handed the result and says
 /// how to take it back -- worked out from whatever the caller saved
 /// before running (a `save_changes` commit, the branch it was on).
 pub fn logged(repo: &Path, label: &str, run: impl FnOnce() -> Result<String, String>, undo: impl FnOnce(&Result<String, String>) -> Undo) -> Result<String, String> {
-    let before = rev(repo, "HEAD");
-    let branch = current_branch(repo);
+    logged_from(repo, label, Start::read(repo), run, undo)
+}
+
+/// `logged`, from a `start` the caller already read (for its undo), so
+/// it isn't read twice.
+pub fn logged_from(repo: &Path, label: &str, start: Start, run: impl FnOnce() -> Result<String, String>, undo: impl FnOnce(&Result<String, String>) -> Undo) -> Result<String, String> {
     let result = run();
+    let after = rev(repo, "HEAD");
+    write_entry(repo, label, start, after, &result, undo(&result));
+    result
+}
+
+/// `logged`, for an operation that can't move HEAD (staging, a push, a
+/// stash): where things stood is read *while* it runs, not before, and
+/// HEAD isn't read again after -- so the operation waits for no `git`
+/// run but its own.
+pub fn logged_keeping_head(repo: &Path, label: &str, run: impl FnOnce() -> Result<String, String>, undo: impl FnOnce(&Result<String, String>) -> Undo) -> Result<String, String> {
+    let (start, result) = std::thread::scope(|s| {
+        let start = s.spawn(|| Start::read(repo));
+        let result = run();
+        (start.join().unwrap_or_default(), result)
+    });
+    let after = start.head.clone();
+    write_entry(repo, label, start, after, &result, undo(&result));
+    result
+}
+
+fn write_entry(repo: &Path, label: &str, start: Start, after: String, result: &Result<String, String>, undo: Undo) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     // Two operations in the same millisecond still get their own ids.
     let last = entries(repo, 1).first().map(|e| e.time).unwrap_or(0);
-    let entry = Entry {
-        time: now.max(last + 1),
-        label: label.to_string(),
-        branch,
-        after: rev(repo, "HEAD"),
-        before,
-        ok: result.is_ok(),
-        undo: undo(&result),
-    };
+    let entry = Entry { time: now.max(last + 1), label: label.to_string(), branch: start.branch, after, before: start.head, ok: result.is_ok(), undo };
     // A log that can't be written mustn't fail the operation itself.
     let _ = record(repo, &entry);
-    result
 }
 
 /// The log, newest first, at most `limit` entries.
@@ -275,6 +343,12 @@ pub fn preview(repo: &Path, undo: &Undo) -> Vec<String> {
             }
         }
         Undo::ApplyPatch(_) => out.push("+ put the discarded lines back".to_string()),
+        Undo::Unignore { pattern, local } => out.push(format!("stop ignoring {pattern} ({})", if *local { "info/exclude" } else { ".gitignore" })),
+        Undo::SpinOff { name, from, was } => {
+            out.push(format!("{from} goes back to {}", subject(was)));
+            out.push(format!("switch back to {from}, and delete {name}"));
+        }
+        Undo::CreateTag { name, at } => out.push(format!("+ recreate the tag {name} at {}", subject(at))),
         Undo::Not(why) => out.push(why.clone()),
     }
     out
@@ -334,6 +408,14 @@ pub fn apply(repo: &Path, undo: &Undo) -> Result<String, String> {
             let patch = String::from_utf8(run_action_bytes(repo, blob)?).map_err(|e| e.to_string())?;
             crate::process::run_action_stdin(repo, &s(&["apply", "--whitespace=nowarn", "-"]), &patch)
         }
+        Undo::Unignore { pattern, local } => crate::unignore(repo, pattern, *local),
+        Undo::SpinOff { name, from, was } => {
+            let mut out = run_action(repo, &s(&["branch", "-f", from, was]))?;
+            out.push_str(&run_action(repo, &s(&["switch", from]))?);
+            out.push_str(&run_action(repo, &s(&["branch", "-D", name]))?);
+            Ok(out)
+        }
+        Undo::CreateTag { name, at } => run_action(repo, &s(&["tag", name, at])),
         Undo::Not(why) => Err(why.clone()),
     }
 }
@@ -372,6 +454,27 @@ mod tests {
         assert_eq!(read[1].undo, undo);
         assert_eq!(read[1].label, "discard weird label", "separators can't break the line");
         assert!(!dir.path().join(".fenix").exists() && dir.path().join(".git/fenix/oplog").exists(), "the log lives in the git dir");
+    }
+
+    #[test]
+    fn an_operation_that_keeps_head_is_logged_with_where_things_stood() {
+        let dir = repo("oplog_keeping_head");
+        let head = rev(dir.path(), "HEAD");
+        dir.write("b.txt", "b\n");
+        let result = logged_keeping_head(dir.path(), "stage b.txt", || crate::stage_file(dir.path(), "b.txt"), |_| Undo::Not("stage it back".into()));
+        assert!(result.is_ok(), "{result:?}");
+        let entry = &entries(dir.path(), 1)[0];
+        assert_eq!((entry.label.as_str(), entry.before.as_str(), entry.after.as_str()), ("stage b.txt", head.as_str(), head.as_str()));
+        assert_eq!(entry.branch, current_branch(dir.path()));
+
+        // And one that moves it, from a start read beforehand.
+        dir.write("a.txt", "two\n");
+        let start = Start::read(dir.path());
+        logged_from(dir.path(), "commit", start, || crate::commit(dir.path(), "second"), |_| Undo::Not("x".into())).unwrap();
+        let entry = &entries(dir.path(), 1)[0];
+        assert_eq!(entry.before, head);
+        assert_eq!(entry.after, rev(dir.path(), "HEAD"));
+        assert_ne!(entry.after, head);
     }
 
     #[test]

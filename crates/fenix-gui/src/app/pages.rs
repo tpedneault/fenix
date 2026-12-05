@@ -251,7 +251,14 @@ pub enum PageEvent {
     /// The working tree's state, read first of a snapshot's parts.
     GitFiles { buffer: BufferId, read: u64, status: Option<fenix_git::RepoStatus>, files: Vec<fenix_git::FileEntry> },
     GitDiff { buffer: BufferId, section: git_status::Section, path: String, diff: git_status::DiffState },
+    /// What a stash opened on the Git page holds.
+    GitStash { buffer: BufferId, index: usize, view: git_status::StashView },
     GitDone { buffer: BufferId, label: String, result: Result<String, String> },
+    /// A commit of the compose buffer `compose`'s message finished
+    /// (`App::git_commit_in_background`): `verb` says what it did.
+    GitCommitted { compose: BufferId, verb: &'static str, summary: String, result: Result<String, String> },
+    /// A switch of branch finished (`App::git_switch`).
+    GitSwitched { root: PathBuf, branch: String, outcome: super::git_editor::Switched },
     /// A question for the page to ask -- an undo's preview.
     GitConfirm { buffer: BufferId, confirm: Result<git_status::Confirm, String> },
     /// A file's blame, read off the UI thread.
@@ -999,7 +1006,7 @@ impl App {
             PageEvent::GitDone { buffer, label, result } if matches!(self.pages.get(&buffer).map(|s| &s.model), Some(PageModel::Rebase(_))) => {
                 self.apply_git_rebase_done(buffer, label, result)
             }
-            event @ (PageEvent::GitSnapshot { .. } | PageEvent::GitFiles { .. } | PageEvent::GitDiff { .. } | PageEvent::GitDone { .. } | PageEvent::GitConfirm { .. }) => {
+            event @ (PageEvent::GitSnapshot { .. } | PageEvent::GitFiles { .. } | PageEvent::GitDiff { .. } | PageEvent::GitStash { .. } | PageEvent::GitDone { .. } | PageEvent::GitConfirm { .. }) => {
                 self.apply_git_page_event(event)
             }
             event @ (PageEvent::GitLogData { .. } | PageEvent::GitLogFiles { .. } | PageEvent::GitLogDiff { .. }) => self.apply_git_log_event(event),
@@ -1007,6 +1014,8 @@ impl App {
                 self.apply_git_compare_event(event)
             }
             PageEvent::Blame { path, edits, result } => self.apply_blame(path, edits, result),
+            PageEvent::GitCommitted { compose, verb, summary, result } => self.apply_git_committed(compose, verb, summary, result),
+            PageEvent::GitSwitched { root, branch, outcome } => self.apply_git_switched(root, branch, outcome),
             PageEvent::ChromeGit(state) => {
                 self.apply_chrome_git(state.map(|s| *s));
             }
