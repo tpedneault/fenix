@@ -398,6 +398,13 @@ pub fn bisect_mark(repo: &Path, mark: BisectMark) -> Result<String, String> {
     run_action(repo, &strings(&["bisect", mark.word()]))
 }
 
+/// The line of a bisect step's output naming the first bad commit, once
+/// it's found: `<hash> is the first bad commit` -- or, from git 2.42
+/// (which lets the terms be renamed), `is the first 'bad' commit`.
+pub fn bisect_found(output: &str) -> Option<&str> {
+    output.lines().map(str::trim).find(|l| l.contains("is the first bad commit") || l.contains("is the first 'bad' commit"))
+}
+
 /// Ends the bisect, back on the branch it started from.
 pub fn bisect_reset(repo: &Path) -> Result<String, String> {
     run_action(repo, &strings(&["bisect", "reset"]))
@@ -479,14 +486,21 @@ mod tests {
             let text = std::fs::read_to_string(dir.path().join("a.txt")).unwrap();
             let broken = ["BROKEN", "five", "six"].iter().any(|t| text.contains(t));
             last = bisect_mark(dir.path(), if broken { BisectMark::Bad } else { BisectMark::Good }).unwrap();
-            if last.contains("is the first bad commit") {
+            if bisect_found(&last).is_some() {
                 break;
             }
         }
-        assert!(last.contains("is the first bad commit") && last.contains("step 2"), "{last}");
+        assert!(bisect_found(&last).is_some() && last.contains("step 2"), "{last}");
         bisect_reset(dir.path()).unwrap();
         assert_eq!(crate::in_progress(dir.path()), None);
         assert_eq!(out(dir.path(), &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    }
+
+    #[test]
+    fn the_first_bad_commit_is_found_in_either_git_s_words() {
+        assert_eq!(bisect_found("abc is the first bad commit\ncommit abc\n"), Some("abc is the first bad commit"));
+        assert_eq!(bisect_found("abc is the first 'bad' commit\ncommit abc\n"), Some("abc is the first 'bad' commit"));
+        assert_eq!(bisect_found("Bisecting: 2 revisions left to test after this (roughly 1 step)"), None);
     }
 
     #[test]

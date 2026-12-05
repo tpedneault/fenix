@@ -324,8 +324,8 @@ fn keeps_head(job: &Job) -> bool {
 /// What a bisect step said, in a line: the first bad commit when it's
 /// found, else how far there is to go.
 fn bisect_news(text: &str) -> String {
-    let found = text.lines().find(|l| l.contains("is the first bad commit")).map(str::trim);
-    let subject = text.lines().skip_while(|l| !l.contains("is the first bad commit")).find(|l| l.starts_with("    ")).map(str::trim);
+    let found = fenix_git::bisect_found(text);
+    let subject = found.and_then(|f| text.lines().skip_while(|l| l.trim() != f).find(|l| l.starts_with("    ")).map(str::trim));
     match (found, subject) {
         (Some(found), Some(subject)) => format!("{found} -- {subject} · r a ends the bisect"),
         (Some(found), None) => format!("{found} · r a ends the bisect"),
@@ -1183,6 +1183,17 @@ mod tests {
         press(&mut app, "a");
         assert!(!repo.dir.join(".git/BISECT_LOG").exists(), "ended");
         assert_eq!(repo.git(&["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+    }
+
+    /// Older git says `is the first bad commit`, newer `is the first
+    /// 'bad' commit`: either way the page names it, with its subject.
+    #[test]
+    fn the_bisect_s_end_is_named_in_either_git_s_words() {
+        for verdict in ["is the first bad commit", "is the first 'bad' commit"] {
+            let out = format!("5df0e79 {verdict}\ncommit 5df0e79\nAuthor: T <t@example.com>\n\n    step 2\n\n a.txt | 2 +-\n");
+            assert_eq!(bisect_news(&out), format!("5df0e79 {verdict} -- step 2 · r a ends the bisect"));
+        }
+        assert!(bisect_news("Bisecting: 2 revisions left to test after this (roughly 1 step)\n[abc] x\n").ends_with("r g good, r b bad, r s skip"));
     }
 
     #[test]

@@ -50,7 +50,7 @@ pub use worktree::{add_worktree, checked_out_elsewhere, default_worktree_path, l
 pub use verbs::{
     ahead_behind, autosquash, autosquash_args, branch_args, commit_args, commit_message, commit_with, contains, create_branch_at,
     default_remote, merge_base, merges_cleanly, pull_merge, push_args, push_tags, push_with, remotes, rename_branch, resolve_base, shortstat, stash_args, stash_with, tag,
-    bisect_mark, bisect_reset, bisect_start, delete_remote_tag, delete_tag, ignore, ignore_file, push_tag, spin_off, tag_target, unignore, BisectMark,
+    bisect_found, bisect_mark, bisect_reset, bisect_start, delete_remote_tag, delete_tag, ignore, ignore_file, push_tag, spin_off, tag_target, unignore, BisectMark,
     CommitFlags, CommitKind, PushOptions, StashOptions,
 };
 
