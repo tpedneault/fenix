@@ -11,7 +11,7 @@ impl App {
         if self.wasm.captured.is_some() {
             let caps = event.logical_key == Key::Named(NamedKey::CapsLock);
             let down = event.state == ElementState::Pressed;
-            let keypress = if caps { None } else { keymap::to_keypress(event, self.modifiers) };
+            let keypress = if caps { None } else { keymap::to_keypress(event, self.key_modifiers()) };
             if self.code_surface_captured_key(keypress, caps, down) {
                 return;
             }
@@ -29,12 +29,12 @@ impl App {
             }
             // An F-key a `[[keys]]` entry binds (yours, or a keymap
             // flavour's) goes to it; the rest are the debugger's.
-            let bound = keymap::to_keypress(event, self.modifiers).is_some_and(|k| self.chord_takes_function_key(k));
+            let bound = keymap::to_keypress(event, self.key_modifiers()).is_some_and(|k| self.chord_takes_function_key(k));
             if !bound && self.debug_function_key(named) {
                 return;
             }
         }
-        let keypresses = keymap::to_keypresses(&event.logical_key, event.physical_key, event.text.as_deref(), self.modifiers);
+        let keypresses = keymap::to_keypresses(&event.logical_key, event.physical_key, event.text.as_deref(), self.key_modifiers());
         self.dispatch_keypresses(keypresses, Some(event_loop));
     }
 
@@ -52,6 +52,8 @@ impl App {
         // Standard keys in a listing: F2 renames and Delete deletes, as
         // its `R` and `D` do.
         let keypress = self.standard_explorer_alias(keypress).unwrap_or(keypress);
+        // A Mac's Command keys.
+        let Some(keypress) = self.mac_key(keypress, event_loop) else { return };
         let full = keypress;
         let keypress = keypress.legacy();
         // A feature's informational menu (the Docker panel's `x`) is not a

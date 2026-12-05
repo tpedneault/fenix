@@ -2105,6 +2105,8 @@ impl TempDir {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("fenix-gui-test-{name}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // A Mac's temporary folder is reached by a link (`/var`).
+        let dir = fenix_lsp::normalize(dir.canonicalize().unwrap());
         Self(dir)
     }
     fn path(&self) -> &Path {
