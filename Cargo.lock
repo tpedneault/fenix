@@ -1729,7 +1729,6 @@ version = "1.6.0"
 dependencies = [
  "dirs",
  "fenix-extensions",
- "fenix-picker",
  "fenix-ssh",
  "fenix-storage",
  "fenix-vfs",
