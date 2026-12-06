@@ -6,6 +6,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-05
+
 ### Added
 
 - The sidebar and the explorer pages watch the folders they show: a file
@@ -1493,7 +1495,8 @@ editing grammar and a `SPC` leader for everything else.
 - A Windows installer, for you alone or for everyone on the machine,
   and archives for Windows and Linux.
 
-[Unreleased]: https://github.com/tpedneault/fenix/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/tpedneault/fenix/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/tpedneault/fenix/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/tpedneault/fenix/compare/v1.5.2...v1.6.0
 [1.5.2]: https://github.com/tpedneault/fenix/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/tpedneault/fenix/compare/v1.5.0...v1.5.1
