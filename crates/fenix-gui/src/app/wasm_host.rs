@@ -543,6 +543,18 @@ fn waits(ext: &CodeExtension) -> bool {
     !languages.is_empty() || !markers.is_empty()
 }
 
+/// Whether the project at `root` has a file of one of `languages`
+/// (their config names: `rust`, `cpp`), at its top or in its `src`.
+fn speaks_any(root: &Path, languages: &[&str]) -> bool {
+    let speaks = |dir: &Path| {
+        std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+            let path = entry.path();
+            path.is_file() && fenix_syntax::detect_language_from_path(&path).is_some_and(|l| languages.contains(&crate::lsp::language_config_name(l).as_str()))
+        })
+    };
+    speaks(root) || speaks(&root.join("src"))
+}
+
 /// The same folder, however it's written.
 fn same_dir(a: &Path, b: &Path) -> bool {
     fenix_lsp::normalize(refactor::identity(a)) == fenix_lsp::normalize(refactor::identity(b))
@@ -628,13 +640,13 @@ impl WasmHost {
             return true;
         }
         let languages: Vec<&str> = contexts.iter().flat_map(|c| c.languages.iter().map(String::as_str)).collect();
-        let speaks = |dir: &Path| {
-            std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
-                let path = entry.path();
-                path.is_file() && fenix_syntax::detect_language_from_path(&path).is_some_and(|l| languages.contains(&crate::lsp::language_config_name(l).as_str()))
-            })
-        };
-        speaks(root) || speaks(&root.join("src"))
+        speaks_any(root, &languages)
+    }
+
+    /// Whether the extension `ext` recognises the project at `root` by
+    /// its markers (`Cargo.toml`, `build.zig`).
+    fn knows_by_markers(&self, ext: &str, root: &Path) -> bool {
+        self.installed.iter().find(|e| e.id == ext).is_some_and(|e| e.manifest.contributes.contexts.iter().any(|c| !c.markers.is_empty() && c.holds(root)))
     }
 
     /// The tasks the extensions offer for the project at `root`.
@@ -673,6 +685,13 @@ impl WasmHost {
         let mut tools: Vec<Check> = given
             .iter()
             .flat_map(|(what, map)| map.iter().filter(|((ext, r), _)| same_dir(r, root) && self.is_for(ext, root)).map(move |((ext, _), (languages, spec))| (*what, ext, languages, spec)))
+            // Only for languages the project has files of, or that its
+            // extension knows it by: no Bash or JSON server in a Lua
+            // project with neither (#52).
+            .filter(|(_, ext, languages, _)| {
+                let languages: Vec<&str> = languages.iter().map(String::as_str).collect();
+                self.knows_by_markers(ext, root) || speaks_any(root, &languages)
+            })
             .map(|(what, ext, languages, spec)| {
                 let path = Path::new(&spec.executable);
                 let label = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| spec.executable.clone());
@@ -5499,11 +5518,26 @@ pub(crate) mod tests {
         assert!(app.wasm.language_server(&root, fenix_syntax::LanguageId::Rust).is_none(), "not a language it named");
         assert!(app.wasm.language_server(&std::env::temp_dir(), fenix_syntax::LanguageId::Cpp).is_none(), "nor another project");
         let checks = app.wasm.doctor_checks(&root);
-        assert_eq!(checks.len(), 2, "its own, and its server's");
-        assert!(checks[0].label == "cmd" && checks[0].detail.starts_with("language server for cpp · test.hello"), "{}", checks[0].detail);
-        assert_eq!((checks[1].label.as_str(), checks[1].health), ("board", fenix_project::doctor::Health::Warn));
-        assert!(matches!(&checks[1].fix, Some(f) if matches!(&f.action, fenix_project::doctor::FixAction::Editor(fenix_project::doctor::EditorFix::RunCommand(c)) if c == "hello.greet")));
+        // Fenix's own project has no C++ file: its C++ server isn't a row
+        // of the doctor's there (#52).
+        assert_eq!(checks.len(), 1, "its own check only");
+        assert_eq!((checks[0].label.as_str(), checks[0].health), ("board", fenix_project::doctor::Health::Warn));
+        assert!(matches!(&checks[0].fix, Some(f) if matches!(&f.action, fenix_project::doctor::FixAction::Editor(fenix_project::doctor::EditorFix::RunCommand(c)) if c == "hello.greet")));
         assert_eq!(app.wasm.tasks(&root).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["hello: build"]);
+    }
+
+    /// A project speaks a language when it has a file of it at its top
+    /// or in `src` (#52).
+    #[test]
+    fn a_project_speaks_the_languages_it_has_files_of() {
+        let root = std::env::temp_dir().join(format!("fenix-speaks-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("init.lua"), "").unwrap();
+        assert!(speaks_any(&root, &["lua"]));
+        assert!(!speaks_any(&root, &["bash", "json"]), "nothing of either");
+        std::fs::write(root.join("src/main.cpp"), "").unwrap();
+        assert!(speaks_any(&root, &["cpp"]), "in src");
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Switched on while Fenix runs, an extension's commands are there at

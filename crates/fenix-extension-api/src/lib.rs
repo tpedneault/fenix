@@ -552,7 +552,11 @@ pub mod page {
             self
         }
 
-        /// A key and what it does, at the page's foot.
+        /// A key and what it does, at the page's foot. While one names
+        /// `Esc` (`.key("Esc", "clear")`, a selection to clear), Esc is
+        /// the page's key, given to `page_key`, rather than closing it;
+        /// `q` still closes. On a canvas page the hint isn't drawn, but
+        /// still counts.
         pub fn key(mut self, keys: &str, what: &str) -> Page {
             self.keys.push(super::KeyHint { keys: keys.into(), what: what.into() });
             self

@@ -6098,6 +6098,17 @@ const TAB_CHROME_CHARS: usize = 8;
 /// The close glyph's own `" × "` width, in chars, carved out of a tab's
 /// right edge.
 const TAB_CLOSE_CHARS: usize = 3;
+/// Room kept at a strip's right, past its split button, for how many
+/// tabs are hidden: `" ‹99 99› "`.
+const HIDDEN_TABS_CHARS: usize = 9;
+
+/// How many tabs a strip leaves out, `left` before its first and `right`
+/// after its last: `‹2` and `5›`, or nothing when all are shown (#50).
+fn hidden_tabs_label(left: usize, right: usize) -> Option<String> {
+    let side = |n: usize, s: String| (n > 0).then_some(s);
+    let parts: Vec<String> = [side(left, format!("‹{}", left.min(99))), side(right, format!("{}›", right.min(99)))].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| format!(" {} ", parts.join(" ")))
+}
 
 /// Lays out `tabs` left-to-right within `rect` (a pane's own tab-strip
 /// rect, `tab_strip_height` tall) -- pure and GPU-free like `pane_content_

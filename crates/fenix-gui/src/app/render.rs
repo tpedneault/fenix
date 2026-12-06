@@ -592,12 +592,23 @@ impl App {
             // more tabs than fit, the strip scrolls to it rather than
             // leaving it past the right edge (#50).
             let order = self.pane_tab_order(pane);
-            let start = match active_buffer.and_then(|b| order.iter().position(|&id| id == b)) {
-                Some(active) => first_tab_shown(active, strip_rect.w, |i| tab_width(self.tab_label(order[i]).chars().count(), title_char_width)),
-                None => 0,
+            let active_at = active_buffer.and_then(|b| order.iter().position(|&id| id == b));
+            let lay_out = |room: fenix_window::Rect| {
+                let start = match active_at {
+                    Some(active) => first_tab_shown(active, room.w, |i| tab_width(self.tab_label(order[i]).chars().count(), title_char_width)),
+                    None => 0,
+                };
+                let tabs = order[start..].iter().map(|&id| (id, self.tab_label(id).chars().count()));
+                (start, pane_tab_layout_iter(room, title_char_width, tabs))
             };
-            let tabs = order[start..].iter().map(|&id| (id, self.tab_label(id).chars().count()));
-            let layout = pane_tab_layout_iter(strip_rect, title_char_width, tabs);
+            let (mut start, mut layout) = lay_out(strip_rect);
+            // With tabs hidden, room is kept at the right for the split
+            // button and how many are hidden each side (#50).
+            if start > 0 || start + layout.len() < order.len() {
+                let reserve = (TAB_CLOSE_CHARS + HIDDEN_TABS_CHARS) as f32 * title_char_width;
+                (start, layout) = lay_out(fenix_window::Rect { w: (strip_rect.w - reserve).max(0.0), ..strip_rect });
+            }
+            let hidden = hidden_tabs_label(start, order.len().saturating_sub(start + layout.len()));
             let mut spans: Vec<(String, glyphon::Color, bool)> = Vec::new();
             let mut active_flags: Vec<bool> = Vec::new();
             let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::new();
@@ -655,6 +666,9 @@ impl App {
             // The split button, right after the tabs.
             if !layout.is_empty() {
                 spans.push((format!(" {} ", icon::WINDOW), theme.gutter_fg, true));
+            }
+            if let Some(hidden) = hidden {
+                spans.push((hidden, theme.gutter_fg, false));
             }
             // The focused pane's breadcrumb is the Ember Trail's ribbon while
             // there's one.
