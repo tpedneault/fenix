@@ -193,6 +193,9 @@ interface types {
         lines: list<line>,
         /// The line the cursor is on: tinted, and kept in view.
         focus: option<u32>,
+        /// Its keys, at its foot. While one names `Esc`, Esc is the
+        /// page's key rather than closing it (a canvas's too, though not
+        /// drawn).
         keys: list<key-hint>,
         popup: option<popup>,
         /// Laid out cell by cell instead: `lines`, `focus`, `keys` and

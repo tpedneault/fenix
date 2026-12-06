@@ -89,6 +89,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An extension's page can keep Esc while it has something to clear: while
+  one of its key hints names `Esc` (`.key("Esc", "clear")`), Esc goes to
+  the page, as it does in Visual mode, rather than closing it. `q` still
+  closes, and `:` stays the command line. Extensions built for 1.6 need
+  nothing new. (#72)
+- With more tabs than fit, a pane's tab strip says how many are hidden
+  each side (`‹2 5›`), beside its split button, which no longer falls off
+  the strip's end. (#50)
+- The project doctor lists an extension's language server, debug adapter
+  or formatter only where the project has files of its languages, or the
+  extension knows the project by its markers: no Bash or JSON server in a
+  Lua project with neither. (#52)
 - Debugger: continuing or stepping lets go of the line it was stopped on
   at once -- its highlight, the stack, the values written inline -- until
   the next stop lights its own. Most debug adapters don't say they've

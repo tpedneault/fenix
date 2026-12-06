@@ -206,6 +206,14 @@ impl CodePage {
         self.stopped.is_none() && self.shown.as_ref().is_some_and(|p| p.mouse)
     }
 
+    /// Whether Esc is its key, not the one that closes it: while a key
+    /// hint of its names `Esc` (`Esc clear`), shown or, on a canvas,
+    /// not.
+    pub fn claims_escape(&self) -> bool {
+        self.stopped.is_none()
+            && self.shown.as_ref().is_some_and(|p| p.keys.iter().any(|hint| hint.keys.split(|c: char| c.is_whitespace() || matches!(c, '/' | ',' | '·')).any(|k| k.eq_ignore_ascii_case("esc") || k.eq_ignore_ascii_case("escape"))))
+    }
+
     /// Whether Space is its key, not the leader.
     pub fn claims_space(&self) -> bool {
         self.typing() || self.shown.as_ref().is_some_and(|p| p.space)
@@ -216,6 +224,9 @@ impl CodePage {
         // extension's: they close the popup, not the page.
         let popup = self.shown.as_ref().is_some_and(|p| p.popup.is_some() || p.canvas.as_ref().is_some_and(|c| c.popup.is_some()));
         match key {
+            // Esc is the page's while one of its key hints names it --
+            // a selection to clear -- as it is in Visual mode (#72).
+            Key::Escape if self.claims_escape() => Action::Key(wit::Key::Escape),
             Key::Char('q') | Key::Escape if !popup && !self.typing() => Action::Close,
             Key::Space if self.claims_space() => Action::Key(wit::Key::Char(' ')),
             other => to_wit(other).map_or(Action::None, Action::Key),
@@ -511,6 +522,15 @@ mod tests {
         assert_eq!(p.key(Key::Space), Action::None, "Space is the leader");
         assert_eq!(p.key(Key::Escape), Action::Key(wit::Key::Escape), "the popup's to close, not the page");
         p.shown.as_mut().unwrap().popup = None;
+        assert_eq!(p.key(Key::Escape), Action::Close);
+        // A hint naming Esc -- a selection to clear -- makes it the
+        // page's; `q` still closes (#72).
+        p.shown.as_mut().unwrap().keys.push(wit::KeyHint { keys: "Esc".into(), what: "clear".into() });
+        assert_eq!(p.key(Key::Escape), Action::Key(wit::Key::Escape));
+        assert_eq!(p.key(Key::Char('q')), Action::Close);
+        p.shown.as_mut().unwrap().keys = vec![wit::KeyHint { keys: "v / Esc".into(), what: "select".into() }];
+        assert!(p.claims_escape());
+        p.shown.as_mut().unwrap().keys = vec![wit::KeyHint { keys: "escort".into(), what: "not Esc".into() }];
         assert_eq!(p.key(Key::Escape), Action::Close);
         p.stopped = Some("test.hello stopped: it crashed".into());
         assert!(layout(&p, 100).all_text().contains("it crashed -- SPC h l"));

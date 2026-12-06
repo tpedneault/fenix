@@ -182,6 +182,18 @@ fn the_tab_strip_scrolls_to_keep_the_active_tab_in_view() {
     assert_eq!(first_tab_shown(0, 45.0, width), 0);
 }
 
+/// A strip with tabs left out says how many, each side (#50).
+#[test]
+fn the_tab_strip_says_how_many_tabs_are_hidden() {
+    assert_eq!(hidden_tabs_label(0, 0), None);
+    assert_eq!(hidden_tabs_label(3, 0).as_deref(), Some(" ‹3 "));
+    assert_eq!(hidden_tabs_label(0, 5).as_deref(), Some(" 5› "));
+    assert_eq!(hidden_tabs_label(2, 5).as_deref(), Some(" ‹2 5› "));
+    let widest = hidden_tabs_label(250, 400).unwrap();
+    assert_eq!(widest, " ‹99 99› ");
+    assert_eq!(widest.chars().count(), HIDDEN_TABS_CHARS, "the room kept for it");
+}
+
 #[test]
 fn pane_tab_layout_iter_stops_resolving_tabs_once_the_strip_is_full() {
     use std::cell::Cell;
